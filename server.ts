@@ -24,6 +24,11 @@ import {
 } from './src/lib/schemas.ts';
 import { buildSeedDatabase } from './src/lib/seed-data.ts';
 import {
+  analyzeSmartAddInput,
+  SmartAddApiError,
+  SmartAddConfigError,
+} from './src/lib/smart-add.ts';
+import {
   getTelegramStatus,
   isTelegramConfigured,
   mutateDB,
@@ -57,6 +62,8 @@ const MAX_LOGIN_ATTEMPTS = 10;
 // General per-IP API rate limiting (keeps single-instance Telegram store responsive)
 const API_WINDOW_MS = 60 * 1000;
 const MAX_API_REQUESTS = 120;
+const SMART_ADD_WINDOW_MS = 60 * 1000;
+const MAX_SMART_ADD_REQUESTS = 20;
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -77,6 +84,7 @@ interface SessionRecord {
 const sessions = new Map<string, SessionRecord>();
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+const smartAddRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function getConfiguredPassword(): string {
   return (process.env.APP_PASSWORD ?? '').trim();
@@ -326,6 +334,9 @@ function pruneExpiredRateLimits(): void {
   for (const [ip, entry] of apiRateBuckets.entries()) {
     if (entry.resetAt <= now) apiRateBuckets.delete(ip);
   }
+  for (const [ip, entry] of smartAddRateBuckets.entries()) {
+    if (entry.resetAt <= now) smartAddRateBuckets.delete(ip);
+  }
 }
 
 // Periodically prune expired in-memory state so long-running servers stay bounded.
@@ -362,6 +373,28 @@ function recordFailedLogin(ip: string): void {
 
 function clearLoginAttempts(ip: string): void {
   loginAttempts.delete(ip);
+}
+
+function smartAddRateLimiter(req: Request, res: Response, next: NextFunction): void {
+  const now = Date.now();
+  const ip = getClientIp(req);
+  let bucket = smartAddRateBuckets.get(ip);
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 1, resetAt: now + SMART_ADD_WINDOW_MS };
+    smartAddRateBuckets.set(ip, bucket);
+  } else {
+    bucket.count += 1;
+  }
+  if (bucket.count > MAX_SMART_ADD_REQUESTS) {
+    const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    res.status(429).json({
+      error: `Too many Smart Add analyses. Please wait ${retryAfterSec}s and try again.`,
+      code: 'RATE_LIMITED',
+    });
+    return;
+  }
+  next();
 }
 
 function apiRateLimiter(req: Request, res: Response, next: NextFunction): void {
@@ -556,12 +589,16 @@ function requireAuth(req: AuthRequest, res: Response, next: NextFunction): void 
 }
 
 function handleRouteError(res: Response, err: unknown): void {
-  if (err instanceof TelegramConfigError) {
+  if (err instanceof TelegramConfigError || err instanceof SmartAddConfigError) {
     res.status(503).json({ error: err.message, code: err.code });
     return;
   }
   if (err instanceof TelegramApiError) {
     res.status(err.statusCode).json({ error: err.message, code: 'TELEGRAM_ERROR' });
+    return;
+  }
+  if (err instanceof SmartAddApiError) {
+    res.status(err.statusCode).json({ error: err.message, code: 'SMART_ADD_ERROR' });
     return;
   }
   if (err instanceof z.ZodError) {
@@ -1033,6 +1070,109 @@ app.post('/api/tasks/bulk-update', requireAuth, requireCsrfHeaderOnMutations, as
     handleRouteError(res, err);
   }
 });
+
+// --- Smart Add Analyze & Atomic Commit Endpoints ---
+app.post(
+  '/api/smart-add/analyze',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  smartAddRateLimiter,
+  async (req, res) => {
+    try {
+      const bodySchema = z.object({
+        text: z
+          .string()
+          .trim()
+          .min(3, 'Enter at least a short phrase to analyze.')
+          .max(8000, 'Input is too long (max 8,000 characters).'),
+        target: z.enum(['auto', ...ENTITY_KEYS]).default('auto'),
+        todayIso: z
+          .string()
+          .trim()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional(),
+      });
+      const parsed = bodySchema.parse(req.body);
+      const todayIso = parsed.todayIso ?? new Date().toISOString().slice(0, 10);
+
+      const items = await analyzeSmartAddInput({
+        text: parsed.text,
+        target: parsed.target,
+        todayIso,
+      });
+
+      res.json({ items });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
+
+app.post(
+  '/api/smart-add/commit',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  async (req, res) => {
+    try {
+      const bodySchema = z.object({
+        items: z
+          .array(
+            z.object({
+              entity: z.enum(ENTITY_KEYS),
+              data: z.record(z.string(), z.unknown()),
+            }),
+          )
+          .min(1, 'Select at least one item to save.')
+          .max(20, 'Save up to 20 items at a time.'),
+      });
+      const { items } = bodySchema.parse(req.body);
+      const now = new Date().toISOString();
+
+      const grouped: Record<EntityKey, Array<Record<string, unknown>>> = {
+        tasks: [],
+        dsa: [],
+        interview: [],
+        jobs: [],
+        hackathons: [],
+      };
+      const byEntity: Record<EntityKey, number> = {
+        tasks: 0,
+        dsa: 0,
+        interview: 0,
+        jobs: 0,
+        hackathons: 0,
+      };
+
+      for (let i = 0; i < items.length; i += 1) {
+        const entry = items[i]!;
+        const validated = inputSchemas[entry.entity].parse(entry.data);
+        grouped[entry.entity].push({
+          ...validated,
+          id: crypto.randomUUID(),
+          createdAt: now,
+          updatedAt: now,
+        });
+        byEntity[entry.entity] += 1;
+      }
+
+      const { data } = await mutateDB((current) => {
+        const next: DatabaseData = {
+          ...current,
+          tasks: [...grouped.tasks, ...current.tasks] as DatabaseData['tasks'],
+          dsa: [...grouped.dsa, ...current.dsa] as DatabaseData['dsa'],
+          interview: [...grouped.interview, ...current.interview] as DatabaseData['interview'],
+          jobs: [...grouped.jobs, ...current.jobs] as DatabaseData['jobs'],
+          hackathons: [...grouped.hackathons, ...current.hackathons] as DatabaseData['hackathons'],
+        };
+        return { next, result: items.length };
+      });
+
+      res.status(201).json({ created: items.length, byEntity, data });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
 
 // --- Generic CRUD Endpoints for All 5 Entities ---
 app.post('/api/:entity', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {

@@ -386,3 +386,35 @@ export function bulkUpdateTasks(
     body: JSON.stringify({ ids, patch }),
   });
 }
+
+export type SmartAddTarget = 'auto' | EntityKey;
+
+export interface SmartAddDraftItem {
+  entity: EntityKey;
+  summary: string;
+  data: Record<string, unknown>;
+}
+
+export function analyzeSmartAdd(payload: {
+  text: string;
+  target: SmartAddTarget;
+  todayIso: string;
+}): Promise<{ items: SmartAddDraftItem[] }> {
+  return requestJson<{ items: SmartAddDraftItem[] }>('/api/smart-add/analyze', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function commitSmartAdd(
+  items: Array<{ entity: EntityKey; data: Record<string, unknown> }>,
+): Promise<{
+  created: number;
+  byEntity: Record<EntityKey, number>;
+  data: DatabaseData;
+}> {
+  return requestJson('/api/smart-add/commit', {
+    method: 'POST',
+    body: JSON.stringify({ items }),
+  });
+}

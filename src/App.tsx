@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Sun,
   Trophy,
   X,
@@ -21,6 +22,7 @@ import {
 import {
   ApiError,
   bulkUpdateTasks,
+  commitSmartAdd,
   createRecord,
   deleteRecord,
   downloadDatabaseBackup,
@@ -34,6 +36,7 @@ import {
   seedStarterData,
   setUnauthorizedHandler,
   updateRecord,
+  type SmartAddTarget,
 } from './lib/api.ts';
 import {
   createEmptyDatabase,
@@ -53,6 +56,7 @@ import { HackathonsView } from './components/views/HackathonsView.tsx';
 import { ImportView } from './components/views/ImportView.tsx';
 import { SetupModal } from './components/views/SetupModal.tsx';
 import { SessionsModal } from './components/views/SessionsModal.tsx';
+import { SmartAddModal } from './components/views/SmartAddModal.tsx';
 import { LoginGate } from './components/views/LoginGate.tsx';
 import {
   btnPrimaryClass,
@@ -149,6 +153,7 @@ export default function App() {
   const [seeding, setSeeding] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [smartAddOpen, setSmartAddOpen] = useState(false);
 
   // Trigger counter lets header primary CTA open each module's Create modal cleanly
   const [createTriggers, setCreateTriggers] = useState<Record<EntityKey, number>>({
@@ -393,6 +398,27 @@ export default function App() {
     [pushToast],
   );
 
+  const handleCommitSmartAdd = useCallback(
+    async (items: Array<{ entity: EntityKey; data: Record<string, unknown> }>) => {
+      try {
+        const res = await commitSmartAdd(items);
+        setDb(res.data);
+        pushToast(
+          'success',
+          `Saved ${res.created} ${res.created === 1 ? 'item' : 'items'} to Telegram db.json.`,
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try saving again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to save items.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
   const handleLogout = async () => {
     await logoutSession();
     setAuthenticated(false);
@@ -616,6 +642,15 @@ export default function App() {
             >
               {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
+            <button
+              type="button"
+              onClick={() => setSmartAddOpen(true)}
+              title="Smart Add from plain notes"
+              className={btnSecondaryClass}
+            >
+              <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              <span className="hidden sm:inline">Smart Add</span>
+            </button>
             {activeNav.ctaLabel && (
               <button
                 type="button"
@@ -739,6 +774,26 @@ export default function App() {
           setSessionsOpen(false);
           setAuthenticated(false);
           setDb(createEmptyDatabase());
+        }}
+      />
+
+      <SmartAddModal
+        open={smartAddOpen}
+        onClose={() => setSmartAddOpen(false)}
+        defaultTarget={
+          (section === 'tasks' ||
+          section === 'dsa' ||
+          section === 'interview' ||
+          section === 'jobs' ||
+          section === 'hackathons'
+            ? section
+            : 'auto') as SmartAddTarget
+        }
+        connected={Boolean(status?.connected)}
+        onCommit={handleCommitSmartAdd}
+        onAuthError={() => {
+          setAuthEnabled(true);
+          setShowLoginModal(true);
         }}
       />
 
