@@ -1,0 +1,762 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Briefcase,
+  CheckSquare,
+  Code2,
+  Download,
+  FileSpreadsheet,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  MessageSquareText,
+  Moon,
+  Plus,
+  RefreshCw,
+  Settings2,
+  ShieldCheck,
+  Sun,
+  Trophy,
+  X,
+} from 'lucide-react';
+import {
+  ApiError,
+  bulkUpdateTasks,
+  createRecord,
+  deleteRecord,
+  downloadDatabaseBackup,
+  fetchAuthStatus,
+  fetchBootstrap,
+  fetchTelegramStatus,
+  importRows,
+  logoutAllSessions,
+  logoutSession,
+  refreshAccessToken,
+  seedStarterData,
+  setUnauthorizedHandler,
+  updateRecord,
+} from './lib/api.ts';
+import {
+  createEmptyDatabase,
+  type DatabaseData,
+  type EntityKey,
+  type Task,
+  type TaskInput,
+  type TelegramStatus,
+} from './lib/schemas.ts';
+import { formatDateTime } from './lib/dates.ts';
+import { DashboardView, type NavSection } from './components/views/DashboardView.tsx';
+import { TasksView } from './components/views/TasksView.tsx';
+import { DsaView } from './components/views/DsaView.tsx';
+import { InterviewView } from './components/views/InterviewView.tsx';
+import { JobsView } from './components/views/JobsView.tsx';
+import { HackathonsView } from './components/views/HackathonsView.tsx';
+import { ImportView } from './components/views/ImportView.tsx';
+import { SetupModal } from './components/views/SetupModal.tsx';
+import { SessionsModal } from './components/views/SessionsModal.tsx';
+import { LoginGate } from './components/views/LoginGate.tsx';
+import {
+  btnPrimaryClass,
+  btnSecondaryClass,
+  ToastContainer,
+  type ToastMessage,
+} from './components/ui/Primitives.tsx';
+
+const NAV_ITEMS: Array<{
+  id: NavSection;
+  label: string;
+  title: string;
+  subtitle: string;
+  ctaLabel?: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  {
+    id: 'dashboard',
+    label: 'Dashboard',
+    title: 'Command Center',
+    subtitle: 'Daily progress, coding velocity, applications, and upcoming deadlines.',
+    icon: LayoutDashboard,
+  },
+  {
+    id: 'tasks',
+    label: 'Tasks',
+    title: 'Tasks',
+    subtitle: 'Day-to-day execution tracker synced with Telegram db.json.',
+    ctaLabel: 'New Task',
+    icon: CheckSquare,
+  },
+  {
+    id: 'dsa',
+    label: 'DSA Sheet',
+    title: 'DSA Coding Sheet',
+    subtitle: 'Track patterns, complexities, statuses, and Markdown solution notes.',
+    ctaLabel: 'Add Problem',
+    icon: Code2,
+  },
+  {
+    id: 'interview',
+    label: 'Interview Bank',
+    title: 'Interview Bank',
+    subtitle: 'Flashcards, Q&A notes, confidence levels, and revisit queue.',
+    ctaLabel: 'Add Question',
+    icon: MessageSquareText,
+  },
+  {
+    id: 'jobs',
+    label: 'Jobs',
+    title: 'Job Tracker',
+    subtitle: 'Manage your application pipeline across Table and Kanban views.',
+    ctaLabel: 'Add Application',
+    icon: Briefcase,
+  },
+  {
+    id: 'hackathons',
+    label: 'Hackathons',
+    title: 'Hackathons',
+    subtitle: 'Deadlines, live countdowns, tech stacks, and submission status.',
+    ctaLabel: 'Add Hackathon',
+    icon: Trophy,
+  },
+  {
+    id: 'import',
+    label: 'CSV Import',
+    title: 'CSV Data Importer',
+    subtitle: 'Upload spreadsheet exports and append rows straight into Telegram db.json.',
+    icon: FileSpreadsheet,
+  },
+];
+
+function getInitialTheme(): 'light' | 'dark' {
+  if (typeof window === 'undefined') return 'light';
+  const stored = window.localStorage.getItem('ccc_theme');
+  if (stored === 'dark' || stored === 'light') return stored;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
+  const [section, setSection] = useState<NavSection>('dashboard');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [showLoginModal, setShowLoginModal] = useState(false);
+
+  const [status, setStatus] = useState<TelegramStatus | null>(null);
+  const [db, setDb] = useState<DatabaseData>(() => createEmptyDatabase());
+  const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [seeding, setSeeding] = useState(false);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+
+  // Trigger counter lets header primary CTA open each module's Create modal cleanly
+  const [createTriggers, setCreateTriggers] = useState<Record<EntityKey, number>>({
+    tasks: 0,
+    dsa: 0,
+    interview: 0,
+    jobs: 0,
+    hackathons: 0,
+  });
+
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const pushToast = useCallback((tone: ToastMessage['tone'], text: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
+    window.localStorage.setItem('ccc_theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthEnabled(true);
+      setShowLoginModal(true);
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+    };
+  }, []);
+
+  const loadWorkspace = useCallback(
+    async (forceRefresh = false) => {
+      if (forceRefresh) setSyncing(true);
+      else setLoading(true);
+      try {
+        const { status: nextStatus, data: nextDb } = await fetchBootstrap(forceRefresh);
+        setStatus(nextStatus);
+        if (nextStatus.configured && nextStatus.connected) {
+          setDb(nextDb);
+        }
+        if (forceRefresh) {
+          pushToast(
+            nextStatus.connected ? 'success' : 'error',
+            nextStatus.connected
+              ? 'Synced with Telegram db.json.'
+              : nextStatus.error ?? 'Telegram is not configured yet.',
+          );
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthEnabled(true);
+          setShowLoginModal(true);
+          pushToast('info', 'Please sign in to access your workspace.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to load data.');
+        }
+      } finally {
+        setLoading(false);
+        setSyncing(false);
+      }
+    },
+    [pushToast],
+  );
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const auth = await fetchAuthStatus();
+        if (!active) return;
+        setAuthEnabled(auth.authEnabled);
+
+        let isAuthed = auth.authenticated;
+        // Silently exchange rotating 30-day refresh cookie for a fresh 15-min access token
+        if (auth.authEnabled && !isAuthed && auth.hasRefreshSession) {
+          isAuthed = await refreshAccessToken();
+        }
+        if (!active) return;
+
+        setAuthenticated(isAuthed);
+        if (isAuthed) {
+          await loadWorkspace(false);
+        } else {
+          setLoading(false);
+        }
+      } catch {
+        if (active) setLoading(false);
+      } finally {
+        if (active) setAuthChecked(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadWorkspace]);
+
+  const handleSeed = useCallback(async () => {
+    setSeeding(true);
+    try {
+      const res = await seedStarterData(false);
+      setDb(res.data);
+      const nextStatus = await fetchTelegramStatus();
+      setStatus(nextStatus);
+      pushToast('success', 'Starter records saved to your Telegram channel.');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        pushToast('info', 'Please sign in to populate starter data.');
+        return;
+      }
+      pushToast('error', err instanceof Error ? err.message : 'Failed to load starter data.');
+    } finally {
+      setSeeding(false);
+    }
+  }, [pushToast]);
+
+  const handleExport = useCallback(async () => {
+    try {
+      await downloadDatabaseBackup();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        pushToast('info', 'Please sign in to export your backup.');
+        return;
+      }
+      pushToast('error', err instanceof Error ? err.message : 'Export failed.');
+    }
+  }, [pushToast]);
+
+  const makeCreate =
+    <TInput,>(entity: EntityKey, label: string) =>
+    async (input: TInput) => {
+      try {
+        const res = await createRecord<TInput, unknown>(entity, input);
+        setDb(res.data);
+        pushToast('success', `${label} saved.`);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          const msg = err instanceof Error ? err.message : `Failed to create ${label}.`;
+          pushToast('error', msg);
+        }
+        throw err;
+      }
+    };
+
+  const makeUpdate =
+    <TPatch,>(entity: EntityKey) =>
+    async (id: string, patch: TPatch) => {
+      const prevDb = db;
+      // Optimistic local update for snappy inline toggles and dropdowns
+      setDb((current) => {
+        const list = current[entity] as Array<Record<string, unknown>>;
+        return {
+          ...current,
+          [entity]: list.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+        } as DatabaseData;
+      });
+      try {
+        const res = await updateRecord<TPatch, unknown>(entity, id, patch);
+        setDb(res.data);
+      } catch (err) {
+        setDb(prevDb);
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Update failed.');
+        }
+        throw err;
+      }
+    };
+
+  const makeDelete = (entity: EntityKey, label: string) => async (id: string) => {
+    try {
+      const res = await deleteRecord(entity, id);
+      setDb(res.data);
+      pushToast('success', `${label} deleted.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        pushToast('info', 'Session expired — please sign in and try again.');
+      } else {
+        pushToast('error', err instanceof Error ? err.message : `Failed to delete ${label}.`);
+      }
+      throw err;
+    }
+  };
+
+  const handleBulkUpdateTasks = useCallback(
+    async (ids: string[], patch: Partial<TaskInput>, successMessage: string) => {
+      if (ids.length === 0) return;
+      const prevDb = db;
+      const idSet = new Set(ids);
+      setDb((current) => ({
+        ...current,
+        tasks: current.tasks.map((task) =>
+          idSet.has(task.id) ? { ...task, ...patch } : task,
+        ),
+      }));
+      try {
+        const res = await bulkUpdateTasks(ids, patch);
+        setDb(res.data);
+        pushToast('success', successMessage);
+      } catch (err) {
+        setDb(prevDb);
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Bulk update failed.');
+        }
+        throw err;
+      }
+    },
+    [db, pushToast],
+  );
+
+  const handleImport = useCallback(
+    async (entity: EntityKey, rows: Array<Record<string, unknown>>) => {
+      try {
+        const res = await importRows(entity, rows);
+        setDb(res.data);
+        pushToast('success', `Imported ${res.imported} row${res.imported === 1 ? '' : 's'} into Telegram.`);
+        return { imported: res.imported, skipped: res.skipped, errors: res.errors };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and retry import.');
+          return { imported: 0, skipped: rows.length, errors: [] };
+        }
+        pushToast('error', err instanceof Error ? err.message : 'CSV import failed.');
+        return { imported: 0, skipped: rows.length, errors: [] };
+      }
+    },
+    [pushToast],
+  );
+
+  const handleLogout = async () => {
+    await logoutSession();
+    setAuthenticated(false);
+    setShowLoginModal(false);
+    setDb(createEmptyDatabase());
+  };
+
+  const handleLogoutAll = async () => {
+    await logoutAllSessions();
+    setAuthenticated(false);
+    setShowLoginModal(false);
+    setDb(createEmptyDatabase());
+    pushToast('info', 'Signed out of all active sessions.');
+  };
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#f8f9fb] dark:bg-[#0b0f14] text-sm text-slate-500">
+        Loading workspace...
+      </div>
+    );
+  }
+
+  if (authEnabled && !authenticated) {
+    return (
+      <LoginGate
+        onAuthenticated={() => {
+          setAuthenticated(true);
+          void loadWorkspace(false);
+        }}
+      />
+    );
+  }
+
+  const activeNav = NAV_ITEMS.find((n) => n.id === section) ?? NAV_ITEMS[0];
+
+  const countForNav = (id: NavSection): number | null => {
+    if (id === 'tasks') return db.tasks.length;
+    if (id === 'dsa') return db.dsa.length;
+    if (id === 'interview') return db.interview.length;
+    if (id === 'jobs') return db.jobs.length;
+    if (id === 'hackathons') return db.hackathons.length;
+    return null;
+  };
+
+  const handleHeaderCta = () => {
+    if (
+      section === 'tasks' ||
+      section === 'dsa' ||
+      section === 'interview' ||
+      section === 'jobs' ||
+      section === 'hackathons'
+    ) {
+      setCreateTriggers((prev) => ({ ...prev, [section]: prev[section] + 1 }));
+    }
+  };
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full">
+      <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            setSection('dashboard');
+            setMobileNavOpen(false);
+          }}
+          className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap cursor-pointer"
+        >
+          CareerOS
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(false)}
+          className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          aria-label="Close navigation"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1" aria-label="Primary">
+        {NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const active = section === item.id;
+          const count = countForNav(item.id);
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setSection(item.id);
+                setMobileNavOpen(false);
+              }}
+              className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                active
+                  ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <span className="flex items-center gap-2.5 truncate">
+                <Icon className="w-4 h-4 shrink-0" />
+                {item.label}
+              </span>
+              {count !== null && (
+                <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                  {count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-1 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            setSetupOpen(true);
+            setMobileNavOpen(false);
+          }}
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
+        >
+          <Settings2 className="w-4 h-4 shrink-0" />
+          <span className="truncate">Telegram Setup</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSessionsOpen(true);
+            setMobileNavOpen(false);
+          }}
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
+        >
+          <ShieldCheck className="w-4 h-4 shrink-0" />
+          <span className="truncate">Security &amp; Sessions</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleExport()}
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
+        >
+          <Download className="w-4 h-4 shrink-0" />
+          <span className="truncate">Export db.json</span>
+        </button>
+        {authEnabled && (
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span className="truncate">Lock Workspace</span>
+          </button>
+        )}
+        <p className="px-3 pt-2 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums truncate">
+          {status?.connected
+            ? `Synced ${formatDateTime(db.meta.lastSyncedAt ?? status.lastSyncedAt)}`
+            : status?.configured
+              ? 'Connection issue'
+              : 'Env vars needed'}
+        </p>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen flex bg-[#f8f9fb] dark:bg-[#0b0f14] text-slate-900 dark:text-slate-100">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-60 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121821] sticky top-0 h-screen">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Sidebar Drawer */}
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-40 lg:hidden flex bg-slate-950/50 backdrop-blur-[1px]"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setMobileNavOpen(false);
+          }}
+        >
+          <aside className="w-64 max-w-[80vw] h-full bg-white dark:bg-[#121821] border-r border-slate-200 dark:border-slate-800">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-16 px-4 sm:px-6 lg:px-8 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-[#121821]/90 backdrop-blur-sm sticky top-0 z-30 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation"
+              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <h1 className="text-base sm:text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100 truncate">
+              {activeNav.title}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => loadWorkspace(true)}
+              disabled={syncing}
+              title="Sync from Telegram"
+              aria-label="Sync from Telegram"
+              className={`${btnSecondaryClass} px-2.5`}
+            >
+              <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">Sync</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              className={`${btnSecondaryClass} px-2.5`}
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            {activeNav.ctaLabel && (
+              <button
+                type="button"
+                onClick={handleHeaderCta}
+                className={btnPrimaryClass}
+                disabled={!status?.connected}
+              >
+                <Plus className="w-4 h-4" />
+                <span className="hidden sm:inline">{activeNav.ctaLabel}</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        <main className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+          <p className="mb-5 text-sm text-slate-500 dark:text-slate-400">
+            {activeNav.subtitle}
+          </p>
+
+          {loading ? (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                {[0, 1, 2, 3].map((i) => (
+                  <div
+                    key={i}
+                    className="h-28 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121821] animate-pulse"
+                  />
+                ))}
+              </div>
+              <div className="h-64 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121821] animate-pulse" />
+            </div>
+          ) : (
+            <>
+              {section === 'dashboard' && (
+                <DashboardView
+                  data={db}
+                  status={status}
+                  onNavigate={setSection}
+                  onCreateTask={makeCreate<TaskInput>('tasks', 'Task')}
+                  onToggleTask={(task: Task) =>
+                    makeUpdate<{ completed: boolean }>('tasks')(task.id, {
+                      completed: !task.completed,
+                    })
+                  }
+                  onOpenSetup={() => setSetupOpen(true)}
+                  onSeed={handleSeed}
+                  seeding={seeding}
+                />
+              )}
+              {section === 'tasks' && (
+                <TasksView
+                  tasks={db.tasks}
+                  onCreate={makeCreate('tasks', 'Task')}
+                  onUpdate={makeUpdate('tasks')}
+                  onBulkUpdate={handleBulkUpdateTasks}
+                  onDelete={makeDelete('tasks', 'Task')}
+                  createTrigger={createTriggers.tasks}
+                />
+              )}
+              {section === 'dsa' && (
+                <DsaView
+                  problems={db.dsa}
+                  onCreate={makeCreate('dsa', 'Problem')}
+                  onUpdate={makeUpdate('dsa')}
+                  onDelete={makeDelete('dsa', 'Problem')}
+                  createTrigger={createTriggers.dsa}
+                />
+              )}
+              {section === 'interview' && (
+                <InterviewView
+                  questions={db.interview}
+                  onCreate={makeCreate('interview', 'Question')}
+                  onUpdate={makeUpdate('interview')}
+                  onDelete={makeDelete('interview', 'Question')}
+                  createTrigger={createTriggers.interview}
+                />
+              )}
+              {section === 'jobs' && (
+                <JobsView
+                  jobs={db.jobs}
+                  onCreate={makeCreate('jobs', 'Application')}
+                  onUpdate={makeUpdate('jobs')}
+                  onDelete={makeDelete('jobs', 'Application')}
+                  createTrigger={createTriggers.jobs}
+                />
+              )}
+              {section === 'hackathons' && (
+                <HackathonsView
+                  hackathons={db.hackathons}
+                  onCreate={makeCreate('hackathons', 'Hackathon')}
+                  onUpdate={makeUpdate('hackathons')}
+                  onDelete={makeDelete('hackathons', 'Hackathon')}
+                  createTrigger={createTriggers.hackathons}
+                />
+              )}
+              {section === 'import' && (
+                <ImportView connected={Boolean(status?.connected)} onImport={handleImport} />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      <SetupModal
+        open={setupOpen}
+        onClose={() => setSetupOpen(false)}
+        status={status}
+        onRefresh={() => loadWorkspace(true)}
+        refreshing={syncing}
+        onSeed={handleSeed}
+        seeding={seeding}
+        onExport={handleExport}
+      />
+
+      <SessionsModal
+        open={sessionsOpen}
+        onClose={() => setSessionsOpen(false)}
+        authEnabled={authEnabled}
+        onLogoutAll={handleLogoutAll}
+        onRevokeCurrent={() => {
+          setSessionsOpen(false);
+          setAuthenticated(false);
+          setDb(createEmptyDatabase());
+        }}
+      />
+
+      {showLoginModal && (
+        <LoginGate
+          isModal
+          message="Your session expired or needs to be unlocked before saving changes. Enter your password to continue."
+          onClose={() => setShowLoginModal(false)}
+          onAuthenticated={() => {
+            setAuthenticated(true);
+            setShowLoginModal(false);
+            pushToast('success', 'Signed in. You can continue saving changes.');
+            void loadWorkspace(false);
+          }}
+        />
+      )}
+
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}

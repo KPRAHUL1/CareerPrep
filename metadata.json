@@ -1,0 +1,6 @@
+{
+  "name": "Career Command Center",
+  "description": "Personal learning and career command center backed by a private Telegram Channel JSON database for tracking daily tasks, DSA coding problems, interview Q&A, job applications, hackathons, and CSV imports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

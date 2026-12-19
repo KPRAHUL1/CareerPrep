@@ -1,0 +1,1235 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import compression from 'compression';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { z } from 'zod';
+import {
+  codingProblemInputSchema,
+  codingProblemPatchSchema,
+  createEmptyDatabase,
+  ENTITY_KEYS,
+  hackathonInputSchema,
+  hackathonPatchSchema,
+  interviewQuestionInputSchema,
+  interviewQuestionPatchSchema,
+  jobApplicationInputSchema,
+  jobApplicationPatchSchema,
+  taskInputSchema,
+  taskPatchSchema,
+  type DatabaseData,
+  type EntityKey,
+} from './src/lib/schemas.ts';
+import { buildSeedDatabase } from './src/lib/seed-data.ts';
+import {
+  getTelegramStatus,
+  isTelegramConfigured,
+  mutateDB,
+  readDB,
+  TelegramApiError,
+  TelegramConfigError,
+  waitForPendingWrites,
+} from './src/lib/telegram-db.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT ?? 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+// --- Professional Access + Rotating Refresh Token Auth ---
+// Signing secret reads from env with an in-memory CSPRNG fallback.
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const ACCESS_COOKIE_NAME = 'ccc_access';
+const REFRESH_COOKIE_NAME = 'ccc_refresh';
+const ACCESS_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const ROTATION_GRACE_MS = 10_000; // Allow brief parallel tab refreshes
+
+// Brute-force protection on login
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const MAX_LOGIN_ATTEMPTS = 10;
+
+// General per-IP API rate limiting (keeps single-instance Telegram store responsive)
+const API_WINDOW_MS = 60 * 1000;
+const MAX_API_REQUESTS = 120;
+const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+let isShuttingDown = false;
+
+interface SessionRecord {
+  id: string;
+  refreshHash: string;
+  previousHash: string | null;
+  rotatedAt: number;
+  device: string;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: number;
+  revoked: boolean;
+}
+
+const sessions = new Map<string, SessionRecord>();
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function getConfiguredPassword(): string {
+  return (process.env.APP_PASSWORD ?? '').trim();
+}
+
+function isAuthEnabled(): boolean {
+  return getConfiguredPassword().length > 0;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function safeEqualString(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function safeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf-8'), Buffer.from(b, 'utf-8'));
+}
+
+function summarizeUserAgent(uaHeader: string | undefined): string {
+  if (!uaHeader) return 'Unknown browser';
+  const browser = uaHeader.includes('Edg/')
+    ? 'Edge'
+    : uaHeader.includes('Chrome/')
+      ? 'Chrome'
+      : uaHeader.includes('Firefox/')
+        ? 'Firefox'
+        : uaHeader.includes('Safari/')
+          ? 'Safari'
+          : 'Browser';
+  const os = uaHeader.includes('Windows')
+    ? 'Windows'
+    : uaHeader.includes('Mac OS')
+      ? 'macOS'
+      : uaHeader.includes('Android')
+        ? 'Android'
+        : uaHeader.includes('iPhone') || uaHeader.includes('iPad')
+          ? 'iOS'
+          : uaHeader.includes('Linux')
+            ? 'Linux'
+            : 'Device';
+  return `${browser} · ${os}`;
+}
+
+function pruneExpiredSessions(): void {
+  const now = Date.now();
+  for (const [id, rec] of sessions.entries()) {
+    if (rec.revoked || rec.expiresAt <= now) {
+      sessions.delete(id);
+    }
+  }
+}
+
+function signAccessToken(sessionId: string): string {
+  const now = Date.now();
+  const exp = now + ACCESS_TTL_MS;
+  const payload = Buffer.from(
+    JSON.stringify({ typ: 'access', sid: sessionId, iat: now, exp }),
+    'utf-8',
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAccessToken(token: string | undefined): { sid: string } | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return null;
+
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+      typ?: string;
+      sid?: string;
+      exp?: number;
+    };
+    if (parsed.typ !== 'access' || !parsed.sid || typeof parsed.exp !== 'number') {
+      return null;
+    }
+    if (parsed.exp <= Date.now()) return null;
+
+    const session = sessions.get(parsed.sid);
+    if (!session || session.revoked || session.expiresAt <= Date.now()) {
+      return null;
+    }
+    return { sid: parsed.sid };
+  } catch {
+    return null;
+  }
+}
+
+function generateRefreshCookieValue(sessionId: string): {
+  rawToken: string;
+  cookieValue: string;
+  hash: string;
+} {
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const hash = sha256Hex(rawToken);
+  return { rawToken, cookieValue: `${sessionId}.${rawToken}`, hash };
+}
+
+function parseRefreshCookieValue(value: string | undefined): { sid: string; rawToken: string } | null {
+  if (!value) return null;
+  const idx = value.indexOf('.');
+  if (idx <= 0 || idx >= value.length - 1) return null;
+  return { sid: value.slice(0, idx), rawToken: value.slice(idx + 1) };
+}
+
+function createSession(req: Request): {
+  session: SessionRecord;
+  accessToken: string;
+  refreshCookieValue: string;
+} {
+  pruneExpiredSessions();
+  const id = crypto.randomUUID();
+  const now = new Date();
+  const { cookieValue, hash } = generateRefreshCookieValue(id);
+
+  const session: SessionRecord = {
+    id,
+    refreshHash: hash,
+    previousHash: null,
+    rotatedAt: 0,
+    device: summarizeUserAgent(req.headers['user-agent']),
+    createdAt: now.toISOString(),
+    lastUsedAt: now.toISOString(),
+    expiresAt: now.getTime() + REFRESH_TTL_MS,
+    revoked: false,
+  };
+  sessions.set(id, session);
+
+  return {
+    session,
+    accessToken: signAccessToken(id),
+    refreshCookieValue: cookieValue,
+  };
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      out[key] = decodeURIComponent(val);
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string' && proto.split(',')[0]?.trim() === 'https') return true;
+  return isProduction;
+}
+
+function appendSetCookie(res: Response, cookieStr: string): void {
+  const existing = res.getHeader('Set-Cookie');
+  if (!existing) {
+    res.setHeader('Set-Cookie', [cookieStr]);
+  } else if (Array.isArray(existing)) {
+    res.setHeader('Set-Cookie', [...existing, cookieStr]);
+  } else {
+    res.setHeader('Set-Cookie', [String(existing), cookieStr]);
+  }
+}
+
+function setAuthCookies(
+  req: Request,
+  res: Response,
+  accessToken: string,
+  refreshCookieValue: string,
+): void {
+  const securePart = isHttpsRequest(req) ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
+  const accessMaxAge = Math.floor(ACCESS_TTL_MS / 1000);
+  const refreshMaxAge = Math.floor(REFRESH_TTL_MS / 1000);
+
+  appendSetCookie(
+    res,
+    `${ACCESS_COOKIE_NAME}=${encodeURIComponent(accessToken)}; Path=/; Max-Age=${accessMaxAge}; HttpOnly${securePart}`,
+  );
+  appendSetCookie(
+    res,
+    `${REFRESH_COOKIE_NAME}=${encodeURIComponent(refreshCookieValue)}; Path=/api/auth; Max-Age=${refreshMaxAge}; HttpOnly${securePart}`,
+  );
+}
+
+function clearAuthCookies(req: Request, res: Response): void {
+  const securePart = isHttpsRequest(req) ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
+  appendSetCookie(
+    res,
+    `${ACCESS_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly${securePart}`,
+  );
+  appendSetCookie(
+    res,
+    `${REFRESH_COOKIE_NAME}=; Path=/api/auth; Max-Age=0; HttpOnly${securePart}`,
+  );
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return undefined;
+  const token = authHeader.slice('Bearer '.length).trim();
+  return token || undefined;
+}
+
+function extractAccessToken(req: Request): string | undefined {
+  const bearer = extractBearerToken(req);
+  if (bearer) return bearer;
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies[ACCESS_COOKIE_NAME];
+}
+
+function getClientIp(req: Request): string {
+  if (req.ip && req.ip.trim()) {
+    return req.ip.trim();
+  }
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0]!.trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function pruneExpiredRateLimits(): void {
+  const now = Date.now();
+  for (const [ip, entry] of loginAttempts.entries()) {
+    if (entry.resetAt <= now) loginAttempts.delete(ip);
+  }
+  for (const [ip, entry] of apiRateBuckets.entries()) {
+    if (entry.resetAt <= now) apiRateBuckets.delete(ip);
+  }
+}
+
+// Periodically prune expired in-memory state so long-running servers stay bounded.
+const cleanupTimer = setInterval(() => {
+  pruneExpiredSessions();
+  pruneExpiredRateLimits();
+}, CLEANUP_INTERVAL_MS);
+cleanupTimer.unref();
+
+function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (entry.count >= MAX_LOGIN_ATTEMPTS) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
+    };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function recordFailedLogin(ip: string): void {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginAttempts(ip: string): void {
+  loginAttempts.delete(ip);
+}
+
+function apiRateLimiter(req: Request, res: Response, next: NextFunction): void {
+  // Login already enforces its own stricter brute-force window.
+  if (req.method === 'OPTIONS' || req.path === '/auth/login') {
+    next();
+    return;
+  }
+
+  const now = Date.now();
+  const ip = getClientIp(req);
+  let bucket = apiRateBuckets.get(ip);
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 1, resetAt: now + API_WINDOW_MS };
+    apiRateBuckets.set(ip, bucket);
+  } else {
+    bucket.count += 1;
+  }
+
+  const remaining = Math.max(0, MAX_API_REQUESTS - bucket.count);
+  const resetSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+  res.setHeader('RateLimit-Limit', String(MAX_API_REQUESTS));
+  res.setHeader('RateLimit-Remaining', String(remaining));
+  res.setHeader('RateLimit-Reset', String(resetSec));
+
+  if (bucket.count > MAX_API_REQUESTS) {
+    res.setHeader('Retry-After', String(resetSec));
+    res.status(429).json({
+      error: 'Too many requests. Please slow down and try again shortly.',
+      code: 'RATE_LIMITED',
+    });
+    return;
+  }
+  next();
+}
+
+function requestIdMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const incoming = req.headers['x-request-id'];
+  const id =
+    typeof incoming === 'string' && SAFE_REQUEST_ID_RE.test(incoming.trim())
+      ? incoming.trim()
+      : crypto.randomUUID();
+  res.setHeader('X-Request-Id', id);
+  next();
+}
+
+interface AuthRequest extends Request {
+  sessionId?: string;
+}
+
+function normalizeOrigin(value: string | undefined): string | null {
+  if (!value) return null;
+  try {
+    const parsed = new URL(value.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function getAllowedCorsOrigins(): Set<string> {
+  const allowed = new Set<string>();
+  const rawList = [
+    ...(process.env.ALLOWED_ORIGINS ?? '').split(','),
+    process.env.APP_URL ?? '',
+  ];
+  for (const entry of rawList) {
+    const normalized = normalizeOrigin(entry);
+    if (normalized) allowed.add(normalized);
+  }
+  return allowed;
+}
+
+function getExpectedHost(req: Request): string | undefined {
+  const forwarded = req.headers['x-forwarded-host'];
+  const raw =
+    typeof forwarded === 'string' && forwarded.trim()
+      ? forwarded.split(',')[0]
+      : req.headers.host;
+  return raw?.trim();
+}
+
+function isOriginMatchingHost(
+  origin: string | undefined,
+  expectedHost: string | undefined,
+): boolean {
+  if (!origin || !expectedHost) return false;
+  try {
+    return new URL(origin).host === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+function corsMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const originHeader = req.headers.origin;
+  if (!originHeader) {
+    next();
+    return;
+  }
+
+  const normalizedOrigin = normalizeOrigin(originHeader);
+  const expectedHost = getExpectedHost(req);
+  const isSameOrigin = isOriginMatchingHost(originHeader, expectedHost);
+
+  // Same-origin browser requests do not need cross-origin CORS headers.
+  if (isSameOrigin) {
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+    return;
+  }
+
+  const allowedOrigins = getAllowedCorsOrigins();
+  const isAllowed = Boolean(normalizedOrigin && allowedOrigins.has(normalizedOrigin));
+
+  if (isAllowed && normalizedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', normalizedOrigin);
+    res.append('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'X-Request-Id, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After',
+    );
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With, X-Request-Id',
+      );
+      res.setHeader('Access-Control-Max-Age', '600');
+      res.status(204).end();
+      return;
+    }
+    next();
+    return;
+  }
+
+  // Reject disallowed cross-origin preflights explicitly.
+  if (req.method === 'OPTIONS') {
+    res.status(403).json({ error: 'Origin not allowed by CORS policy.' });
+    return;
+  }
+
+  next();
+}
+
+function requireCsrfHeaderOnMutations(req: Request, res: Response, next: NextFunction): void {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    if (extractBearerToken(req)) {
+      next();
+      return;
+    }
+    const xRequestedWith = req.headers['x-requested-with'];
+    const origin = req.headers.origin;
+    const expectedHost = getExpectedHost(req);
+
+    const hasCustomHeader = xRequestedWith === 'CommandCenter';
+    const originMatches = isOriginMatchingHost(origin, expectedHost);
+
+    if (isAuthEnabled() && !hasCustomHeader && !originMatches) {
+      res.status(403).json({ error: 'Forbidden: Missing CSRF verification header.' });
+      return;
+    }
+  }
+  next();
+}
+
+function requireAuth(req: AuthRequest, res: Response, next: NextFunction): void {
+  if (!isAuthEnabled()) {
+    next();
+    return;
+  }
+  const token = extractAccessToken(req);
+  const verified = verifyAccessToken(token);
+  if (!verified) {
+    res.status(401).json({
+      error: 'Unauthorized: Sign in required.',
+      code: 'UNAUTHORIZED',
+    });
+    return;
+  }
+  req.sessionId = verified.sid;
+  const session = sessions.get(verified.sid);
+  if (session) {
+    session.lastUsedAt = new Date().toISOString();
+  }
+  next();
+}
+
+function handleRouteError(res: Response, err: unknown): void {
+  if (err instanceof TelegramConfigError) {
+    res.status(503).json({ error: err.message, code: err.code });
+    return;
+  }
+  if (err instanceof TelegramApiError) {
+    res.status(err.statusCode).json({ error: err.message, code: 'TELEGRAM_ERROR' });
+    return;
+  }
+  if (err instanceof z.ZodError) {
+    res.status(400).json({
+      error: err.issues[0]?.message ?? 'Validation failed.',
+      issues: err.issues,
+    });
+    return;
+  }
+  console.error('Server error:', err);
+  res.status(500).json({ error: 'An unexpected server error occurred.' });
+}
+
+const inputSchemas = {
+  tasks: taskInputSchema,
+  dsa: codingProblemInputSchema,
+  interview: interviewQuestionInputSchema,
+  jobs: jobApplicationInputSchema,
+  hackathons: hackathonInputSchema,
+} as const;
+
+const patchSchemas = {
+  tasks: taskPatchSchema,
+  dsa: codingProblemPatchSchema,
+  interview: interviewQuestionPatchSchema,
+  jobs: jobApplicationPatchSchema,
+  hackathons: hackathonPatchSchema,
+} as const;
+
+function isEntityKey(value: string): value is EntityKey {
+  return (ENTITY_KEYS as readonly string[]).includes(value);
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Request tracing + gzip/deflate compression
+app.use(requestIdMiddleware);
+app.use(
+  compression({
+    threshold: 1024,
+    filter: (req, res) => {
+      if (req.headers['x-no-compression']) return false;
+      return compression.filter(req, res);
+    },
+  }),
+);
+
+// Security headers (iframe-safe: never emit X-Frame-Options)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (req.path.startsWith('/api/auth') || req.path === '/api/export') {
+    res.setHeader('Cache-Control', 'no-store');
+  } else if (
+    req.path === '/api/bootstrap' ||
+    req.path === '/api/db' ||
+    req.path === '/api/status'
+  ) {
+    // Allow browser conditional revalidation (ETag) without caching in shared proxies/CDNs.
+    res.setHeader('Cache-Control', 'private, no-cache');
+  }
+  next();
+});
+
+// Load-balancer liveness & readiness probes (unauthenticated, no secrets exposed)
+app.get('/healthz', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (isShuttingDown) {
+    res.status(503).json({ status: 'draining' });
+    return;
+  }
+  res.status(200).json({ status: 'ok', uptime: Math.floor(process.uptime()) });
+});
+
+app.get('/readyz', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (isShuttingDown) {
+    res.status(503).json({ status: 'draining', telegramConfigured: isTelegramConfigured() });
+    return;
+  }
+  res.status(200).json({ status: 'ready', telegramConfigured: isTelegramConfigured() });
+});
+
+// Strict allowlist CORS + general rate limiting on /api routes (never wildcard *)
+app.use('/api', corsMiddleware);
+app.use('/api', apiRateLimiter);
+
+app.use(express.json({ limit: '5mb' }));
+
+// --- Auth Endpoints (Access + Rotating Refresh Tokens) ---
+app.get('/api/auth/status', (req, res) => {
+  const enabled = isAuthEnabled();
+  if (!enabled) {
+    res.json({ authEnabled: false, authenticated: true, hasRefreshSession: false });
+    return;
+  }
+  const verified = verifyAccessToken(extractAccessToken(req));
+  const cookies = parseCookies(req.headers.cookie);
+  const parsedRefresh = parseRefreshCookieValue(cookies[REFRESH_COOKIE_NAME]);
+  const refreshSession = parsedRefresh ? sessions.get(parsedRefresh.sid) : undefined;
+  const hasRefreshSession = Boolean(
+    refreshSession && !refreshSession.revoked && refreshSession.expiresAt > Date.now(),
+  );
+  res.json({
+    authEnabled: true,
+    authenticated: Boolean(verified),
+    hasRefreshSession,
+    sessionId: verified?.sid ?? null,
+  });
+});
+
+app.post('/api/auth/login', requireCsrfHeaderOnMutations, (req, res) => {
+  if (!isAuthEnabled()) {
+    res.json({ authenticated: true });
+    return;
+  }
+  const ip = getClientIp(req);
+  const limit = checkRateLimit(ip);
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSec));
+    res.status(429).json({
+      error: `Too many failed attempts. Try again in ${Math.ceil(limit.retryAfterSec / 60)} minute(s).`,
+      code: 'RATE_LIMITED',
+    });
+    return;
+  }
+
+  const parsed = z.object({ password: z.string().min(1) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Password is required.' });
+    return;
+  }
+  if (!safeEqualString(parsed.data.password, getConfiguredPassword())) {
+    recordFailedLogin(ip);
+    res.status(401).json({ error: 'Incorrect password.' });
+    return;
+  }
+
+  clearLoginAttempts(ip);
+  const { session, accessToken, refreshCookieValue } = createSession(req);
+  setAuthCookies(req, res, accessToken, refreshCookieValue);
+  res.json({
+    authenticated: true,
+    accessToken,
+    expiresIn: Math.floor(ACCESS_TTL_MS / 1000),
+    sessionId: session.id,
+  });
+});
+
+app.post('/api/auth/refresh', requireCsrfHeaderOnMutations, (req, res) => {
+  if (!isAuthEnabled()) {
+    res.json({ authenticated: true });
+    return;
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const parsed = parseRefreshCookieValue(cookies[REFRESH_COOKIE_NAME]);
+  if (!parsed) {
+    clearAuthCookies(req, res);
+    res.status(401).json({ error: 'No active refresh session.', code: 'REFRESH_EXPIRED' });
+    return;
+  }
+
+  const session = sessions.get(parsed.sid);
+  if (!session || session.revoked || session.expiresAt <= Date.now()) {
+    clearAuthCookies(req, res);
+    res.status(401).json({ error: 'Refresh session expired.', code: 'REFRESH_EXPIRED' });
+    return;
+  }
+
+  const presentedHash = sha256Hex(parsed.rawToken);
+  const matchesCurrent = safeEqualHex(presentedHash, session.refreshHash);
+  const matchesGrace =
+    session.previousHash !== null &&
+    Date.now() - session.rotatedAt < ROTATION_GRACE_MS &&
+    safeEqualHex(presentedHash, session.previousHash);
+
+  if (!matchesCurrent && !matchesGrace) {
+    // Possible refresh token reuse — revoke this session immediately for safety.
+    session.revoked = true;
+    sessions.delete(session.id);
+    clearAuthCookies(req, res);
+    res.status(401).json({ error: 'Session invalidated. Please sign in again.', code: 'TOKEN_REUSE' });
+    return;
+  }
+
+  // Rotate refresh token when presented with current hash
+  let nextRefreshCookieValue = `${session.id}.${parsed.rawToken}`;
+  if (matchesCurrent) {
+    const next = generateRefreshCookieValue(session.id);
+    session.previousHash = session.refreshHash;
+    session.refreshHash = next.hash;
+    session.rotatedAt = Date.now();
+    session.expiresAt = Date.now() + REFRESH_TTL_MS;
+    nextRefreshCookieValue = next.cookieValue;
+  }
+
+  session.lastUsedAt = new Date().toISOString();
+  const accessToken = signAccessToken(session.id);
+  setAuthCookies(req, res, accessToken, nextRefreshCookieValue);
+
+  res.json({
+    authenticated: true,
+    accessToken,
+    expiresIn: Math.floor(ACCESS_TTL_MS / 1000),
+    sessionId: session.id,
+  });
+});
+
+app.post('/api/auth/logout', requireCsrfHeaderOnMutations, (req, res) => {
+  const verified = verifyAccessToken(extractAccessToken(req));
+  const cookies = parseCookies(req.headers.cookie);
+  const parsedRefresh = parseRefreshCookieValue(cookies[REFRESH_COOKIE_NAME]);
+
+  if (verified?.sid) sessions.delete(verified.sid);
+  if (parsedRefresh?.sid) sessions.delete(parsedRefresh.sid);
+
+  clearAuthCookies(req, res);
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/logout-all', requireAuth, requireCsrfHeaderOnMutations, (req, res) => {
+  sessions.clear();
+  clearAuthCookies(req, res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/sessions', requireAuth, (req: AuthRequest, res) => {
+  pruneExpiredSessions();
+  const currentSid = req.sessionId;
+  const list = Array.from(sessions.values())
+    .sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt))
+    .map((s) => ({
+      id: s.id,
+      device: s.device,
+      createdAt: s.createdAt,
+      lastUsedAt: s.lastUsedAt,
+      expiresAt: new Date(s.expiresAt).toISOString(),
+      isCurrent: s.id === currentSid,
+    }));
+  res.json({ sessions: list });
+});
+
+app.delete('/api/auth/sessions/:sessionId', requireAuth, requireCsrfHeaderOnMutations, (req: AuthRequest, res) => {
+  const sessionId = String(req.params.sessionId ?? '').trim();
+  if (!sessionId || !sessions.has(sessionId)) {
+    res.status(404).json({ error: 'Session not found.' });
+    return;
+  }
+  sessions.delete(sessionId);
+  if (sessionId === req.sessionId) {
+    clearAuthCookies(req, res);
+  }
+  res.json({ revokedId: sessionId });
+});
+
+// --- Fast Single Round-Trip Bootstrap Endpoint ---
+app.get('/api/bootstrap', requireAuth, async (req, res) => {
+  try {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    if (forceRefresh && isTelegramConfigured()) {
+      const data = await readDB(true);
+      const status = await getTelegramStatus(isAuthEnabled());
+      res.json({ status, data });
+      return;
+    }
+    const status = await getTelegramStatus(isAuthEnabled());
+    const data =
+      status.configured && status.connected
+        ? await readDB(false)
+        : createEmptyDatabase();
+    res.json({ status, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// --- Status & DB Endpoints ---
+app.get('/api/status', async (_req, res) => {
+  try {
+    const status = await getTelegramStatus(isAuthEnabled());
+    res.json(status);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/db', requireAuth, async (req, res) => {
+  try {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const data = await readDB(forceRefresh);
+    res.json(data);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/export', requireAuth, async (_req, res) => {
+  try {
+    const data = await readDB(false);
+    const filename = `career-command-center-${new Date().toISOString().slice(0, 10)}.json`;
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(JSON.stringify(data, null, 2));
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/seed', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const replace = Boolean((req.body as { replace?: unknown } | undefined)?.replace);
+    const { data, result } = await mutateDB((current) => {
+      const seed = buildSeedDatabase();
+      const totalExisting =
+        current.tasks.length +
+        current.dsa.length +
+        current.interview.length +
+        current.jobs.length +
+        current.hackathons.length;
+
+      if (replace || totalExisting === 0) {
+        return {
+          next: seed,
+          result: {
+            seeded: true,
+            mode: replace ? 'replaced' : 'initialized',
+            counts: {
+              tasks: seed.tasks.length,
+              dsa: seed.dsa.length,
+              interview: seed.interview.length,
+              jobs: seed.jobs.length,
+              hackathons: seed.hackathons.length,
+            },
+          },
+        };
+      }
+
+      const next: DatabaseData = {
+        ...current,
+        tasks: [...seed.tasks, ...current.tasks],
+        dsa: [...seed.dsa, ...current.dsa],
+        interview: [...seed.interview, ...current.interview],
+        jobs: [...seed.jobs, ...current.jobs],
+        hackathons: [...seed.hackathons, ...current.hackathons],
+      };
+
+      return {
+        next,
+        result: {
+          seeded: true,
+          mode: 'appended',
+          counts: {
+            tasks: seed.tasks.length,
+            dsa: seed.dsa.length,
+            interview: seed.interview.length,
+            jobs: seed.jobs.length,
+            hackathons: seed.hackathons.length,
+          },
+        },
+      };
+    });
+
+    res.json({ ...result, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// --- Batch CSV Import Endpoint ---
+app.post('/api/import/:entity', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const entityParam = String(req.params.entity ?? '');
+    if (!isEntityKey(entityParam)) {
+      res.status(400).json({ error: 'Invalid import entity.' });
+      return;
+    }
+
+    const bodySchema = z.object({
+      rows: z.array(z.record(z.string(), z.unknown())).min(1, 'No rows provided').max(500),
+    });
+    const parsedBody = bodySchema.parse(req.body);
+    const schema = inputSchemas[entityParam];
+    const now = new Date().toISOString();
+
+    const validRecords: Array<Record<string, unknown>> = [];
+    const errors: Array<{ row: number; message: string }> = [];
+
+    parsedBody.rows.forEach((row, index) => {
+      const check = schema.safeParse(row);
+      if (check.success) {
+        validRecords.push({
+          ...check.data,
+          id: crypto.randomUUID(),
+          createdAt: now,
+          updatedAt: now,
+        });
+      } else {
+        errors.push({
+          row: index + 1,
+          message: check.error.issues[0]?.message ?? 'Invalid row values',
+        });
+      }
+    });
+
+    if (validRecords.length === 0) {
+      res.status(400).json({
+        error: 'None of the rows matched the required schema.',
+        errors,
+      });
+      return;
+    }
+
+    const { data } = await mutateDB((current) => {
+      const existing = current[entityParam] as Array<Record<string, unknown>>;
+      const next = {
+        ...current,
+        [entityParam]: [...validRecords, ...existing],
+      } as DatabaseData;
+      return { next, result: validRecords.length };
+    });
+
+    res.status(201).json({
+      imported: validRecords.length,
+      skipped: errors.length,
+      errors: errors.slice(0, 10),
+      data,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// --- Atomic Bulk Update for Tasks (single Telegram write) ---
+app.post('/api/tasks/bulk-update', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const bodySchema = z.object({
+      ids: z.array(z.string().min(1)).min(1, 'Select at least one task').max(200),
+      patch: taskPatchSchema.refine((p) => Object.keys(p).length > 0, {
+        message: 'Patch cannot be empty',
+      }),
+    });
+    const { ids, patch } = bodySchema.parse(req.body);
+    const idSet = new Set(ids);
+    const now = new Date().toISOString();
+
+    const { data, result } = await mutateDB((current) => {
+      let updatedCount = 0;
+      const updatedTasks = current.tasks.map((task) => {
+        if (!idSet.has(task.id)) return task;
+        updatedCount += 1;
+        return {
+          ...task,
+          ...patch,
+          id: task.id,
+          updatedAt: now,
+        };
+      });
+      const next: DatabaseData = {
+        ...current,
+        tasks: updatedTasks,
+      };
+      return { next, result: updatedCount };
+    });
+
+    res.json({ updated: result, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// --- Generic CRUD Endpoints for All 5 Entities ---
+app.post('/api/:entity', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const entityParam = String(req.params.entity ?? '');
+    if (!isEntityKey(entityParam)) {
+      res.status(404).json({ error: 'Collection not found.' });
+      return;
+    }
+    const validated = inputSchemas[entityParam].parse(req.body);
+    const now = new Date().toISOString();
+    const record = {
+      ...validated,
+      id: crypto.randomUUID(),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const { data, result } = await mutateDB((current) => {
+      const list = current[entityParam] as Array<Record<string, unknown>>;
+      const next = {
+        ...current,
+        [entityParam]: [record, ...list],
+      } as DatabaseData;
+      return { next, result: record };
+    });
+
+    res.status(201).json({ item: result, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/:entity/:id', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const entityParam = String(req.params.entity ?? '');
+    const id = String(req.params.id ?? '').trim();
+    if (!isEntityKey(entityParam)) {
+      res.status(404).json({ error: 'Collection not found.' });
+      return;
+    }
+    if (!id) {
+      res.status(400).json({ error: 'Missing record id.' });
+      return;
+    }
+
+    const patch = patchSchemas[entityParam].parse(req.body);
+    const now = new Date().toISOString();
+
+    let notFound = false;
+    const { data, result } = await mutateDB((current) => {
+      const list = current[entityParam] as Array<Record<string, unknown>>;
+      const index = list.findIndex((item) => item.id === id);
+      if (index === -1) {
+        notFound = true;
+        return { next: current, result: null };
+      }
+      const updated = {
+        ...list[index],
+        ...patch,
+        id,
+        updatedAt: now,
+      };
+      const updatedList = [...list];
+      updatedList[index] = updated;
+      const next = {
+        ...current,
+        [entityParam]: updatedList,
+      } as DatabaseData;
+      return { next, result: updated };
+    });
+
+    if (notFound) {
+      res.status(404).json({ error: 'Record not found.' });
+      return;
+    }
+
+    res.json({ item: result, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/:entity/:id', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const entityParam = String(req.params.entity ?? '');
+    const id = String(req.params.id ?? '').trim();
+    if (!isEntityKey(entityParam)) {
+      res.status(404).json({ error: 'Collection not found.' });
+      return;
+    }
+    if (!id) {
+      res.status(400).json({ error: 'Missing record id.' });
+      return;
+    }
+
+    let notFound = false;
+    const { data } = await mutateDB((current) => {
+      const list = current[entityParam] as Array<Record<string, unknown>>;
+      const filtered = list.filter((item) => item.id !== id);
+      if (filtered.length === list.length) {
+        notFound = true;
+        return { next: current, result: false };
+      }
+      const next = {
+        ...current,
+        [entityParam]: filtered,
+      } as DatabaseData;
+      return { next, result: true };
+    });
+
+    if (notFound) {
+      res.status(404).json({ error: 'Record not found.' });
+      return;
+    }
+
+    res.json({ deletedId: id, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API route not found.' });
+});
+
+async function startServer(): Promise<void> {
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    // Disable Vite HMR WebSocket inside Express middleware mode so preview iframes
+    // never emit unhandled WebSocket connection errors.
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    const assetsPath = path.join(distPath, 'assets');
+    if (fs.existsSync(assetsPath)) {
+      app.use(
+        '/assets',
+        express.static(assetsPath, {
+          maxAge: '1y',
+          immutable: true,
+        }),
+      );
+    }
+    if (fs.existsSync(distPath)) {
+      app.use(
+        express.static(distPath, {
+          maxAge: '1h',
+          index: false,
+        }),
+      );
+      app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  }
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Career Command Center server running on http://localhost:${PORT}`);
+  });
+
+  // Keep-alive timeouts tuned above typical 60s load-balancer idle timeouts
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
+  const shutdown = (signal: string): void => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`Received ${signal}; draining connections and pending writes...`);
+
+    const forceTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out; forcing exit.');
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+
+    server.close(async () => {
+      try {
+        await waitForPendingWrites();
+      } finally {
+        clearTimeout(forceTimer);
+        clearInterval(cleanupTimer);
+        process.exit(0);
+      }
+    });
+  };
+
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
