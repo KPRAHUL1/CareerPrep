@@ -10,6 +10,7 @@ import {
   codingProblemInputSchema,
   codingProblemPatchSchema,
   createEmptyDatabase,
+  customRoadmapSectionSchema,
   ENTITY_KEYS,
   hackathonInputSchema,
   hackathonPatchSchema,
@@ -17,10 +18,17 @@ import {
   interviewQuestionPatchSchema,
   jobApplicationInputSchema,
   jobApplicationPatchSchema,
+  ROADMAP_IDS,
+  ROADMAP_NODE_STATUSES,
+  resumePrepItemInputSchema,
+  roadmapItemInputSchema,
   taskInputSchema,
   taskPatchSchema,
+  type CustomRoadmap,
   type DatabaseData,
   type EntityKey,
+  type ResumePrepItem,
+  type RoadmapItem,
 } from './src/lib/schemas.ts';
 import { buildSeedDatabase } from './src/lib/seed-data.ts';
 import {
@@ -923,7 +931,12 @@ app.post('/api/seed', requireAuth, requireCsrfHeaderOnMutations, async (req, res
 
       if (replace || totalExisting === 0) {
         return {
-          next: seed,
+          next: {
+            ...seed,
+            roadmap: current.roadmap,
+            customRoadmaps: current.customRoadmaps ?? [],
+            resumePrep: current.resumePrep ?? [],
+          },
           result: {
             seeded: true,
             mode: replace ? 'replaced' : 'initialized',
@@ -1168,6 +1181,469 @@ app.post(
       });
 
       res.status(201).json({ created: items.length, byEntity, data });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
+
+// --- Interactive Roadmaps Endpoints (atomic Telegram db.json sync) ---
+app.post('/api/roadmap/upsert', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const validated = roadmapItemInputSchema.parse(req.body);
+    const now = new Date().toISOString();
+
+    const { data, result } = await mutateDB((current) => {
+      const existingList = current.roadmap ?? [];
+      const idx = existingList.findIndex(
+        (item) =>
+          item.roadmapId === validated.roadmapId && item.nodeKey === validated.nodeKey,
+      );
+      if (idx >= 0) {
+        const prev = existingList[idx]!;
+        const updated: RoadmapItem = {
+          ...prev,
+          ...validated,
+          id: prev.id,
+          createdAt: prev.createdAt,
+          updatedAt: now,
+        };
+        const nextList = [...existingList];
+        nextList[idx] = updated;
+        return { next: { ...current, roadmap: nextList }, result: updated };
+      }
+
+      const created: RoadmapItem = {
+        ...validated,
+        id: crypto.randomUUID(),
+        createdAt: now,
+        updatedAt: now,
+      };
+      return {
+        next: { ...current, roadmap: [created, ...existingList] },
+        result: created,
+      };
+    });
+
+    res.json({ item: result, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post(
+  '/api/roadmap/bulk-status',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  async (req, res) => {
+    try {
+      const bodySchema = z.object({
+        roadmapId: z.string().trim().min(1).max(120),
+        status: z.enum(ROADMAP_NODE_STATUSES),
+        nodes: z
+          .array(
+            z.object({
+              nodeKey: z.string().trim().min(1).max(160),
+              sectionKey: z.string().trim().min(1).max(160),
+              title: z.string().trim().min(1).max(200),
+              side: z.enum(['left', 'right', 'center']).default('right'),
+            }),
+          )
+          .min(1)
+          .max(200),
+      });
+      const parsed = bodySchema.parse(req.body);
+      const now = new Date().toISOString();
+
+      const { data } = await mutateDB((current) => {
+        const nextList = [...(current.roadmap ?? [])];
+        for (const node of parsed.nodes) {
+          const idx = nextList.findIndex(
+            (item) =>
+              item.roadmapId === parsed.roadmapId && item.nodeKey === node.nodeKey,
+          );
+          if (idx >= 0) {
+            nextList[idx] = {
+              ...nextList[idx]!,
+              status: parsed.status,
+              updatedAt: now,
+            };
+          } else {
+            nextList.push({
+              id: crypto.randomUUID(),
+              roadmapId: parsed.roadmapId,
+              nodeKey: node.nodeKey,
+              sectionKey: node.sectionKey,
+              title: node.title,
+              side: node.side,
+              status: parsed.status,
+              priority: 'Medium',
+              resourceUrl: '',
+              notes: '',
+              isCustom: false,
+              hidden: false,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+        }
+        return { next: { ...current, roadmap: nextList }, result: parsed.nodes.length };
+      });
+
+      res.json({ updated: parsed.nodes.length, data });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
+
+app.post('/api/roadmap/reset', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const bodySchema = z.object({
+      roadmapId: z.string().trim().min(1).max(120),
+      includeCustom: z.boolean().default(false),
+    });
+    const { roadmapId, includeCustom } = bodySchema.parse(req.body);
+
+    const { data, result } = await mutateDB((current) => {
+      const existing = current.roadmap ?? [];
+      const nextList = existing.filter((item) => {
+        if (item.roadmapId !== roadmapId) return true;
+        if (!includeCustom && item.isCustom) return true;
+        return false;
+      });
+      return {
+        next: { ...current, roadmap: nextList },
+        result: existing.length - nextList.length,
+      };
+    });
+
+    res.json({ cleared: result, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/roadmap/:id', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const id = String(req.params.id ?? '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Missing roadmap item id.' });
+      return;
+    }
+
+    let notFound = false;
+    const { data } = await mutateDB((current) => {
+      const list = current.roadmap ?? [];
+      const filtered = list.filter((item) => item.id !== id);
+      if (filtered.length === list.length) {
+        notFound = true;
+        return { next: current, result: false };
+      }
+      return { next: { ...current, roadmap: filtered }, result: true };
+    });
+
+    if (notFound) {
+      res.status(404).json({ error: 'Roadmap item not found.' });
+      return;
+    }
+
+    res.json({ deletedId: id, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// --- Dynamic Custom Roadmaps & Extra Sections Endpoints ---
+function slugifyRoadmapId(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  const suffix = crypto.randomBytes(3).toString('hex');
+  return cleaned ? `custom-${cleaned}-${suffix}` : `custom-roadmap-${suffix}`;
+}
+
+app.post('/api/roadmaps/create', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const bodySchema = z.object({
+      title: z.string().trim().min(1, 'Roadmap title is required').max(120),
+      shortTitle: z.string().trim().max(60).optional(),
+      description: z.string().max(500).default(''),
+      sections: z.array(customRoadmapSectionSchema).max(60).default([]),
+    });
+    const parsed = bodySchema.parse(req.body);
+    const now = new Date().toISOString();
+    const id = slugifyRoadmapId(parsed.title);
+
+    const record: CustomRoadmap = {
+      id,
+      title: parsed.title,
+      shortTitle: (parsed.shortTitle && parsed.shortTitle.trim()) || parsed.title.slice(0, 40),
+      description: parsed.description.trim(),
+      sections: parsed.sections,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const { data } = await mutateDB((current) => {
+      const existing = current.customRoadmaps ?? [];
+      if (existing.some((r) => r.id === id)) {
+        throw new Error('Roadmap ID collision; please retry.');
+      }
+      return {
+        next: {
+          ...current,
+          customRoadmaps: [record, ...existing],
+        },
+        result: record,
+      };
+    });
+
+    res.status(201).json({ roadmap: record, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch(
+  '/api/roadmaps/:roadmapId',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  async (req, res) => {
+    try {
+      const roadmapId = String(req.params.roadmapId ?? '').trim();
+      if (!roadmapId || roadmapId.length > 120) {
+        res.status(400).json({ error: 'Invalid roadmap id.' });
+        return;
+      }
+
+      const bodySchema = z.object({
+        title: z.string().trim().min(1).max(120).optional(),
+        shortTitle: z.string().trim().max(60).optional(),
+        description: z.string().max(500).optional(),
+        sections: z.array(customRoadmapSectionSchema).max(60).optional(),
+      });
+      const patch = bodySchema.parse(req.body);
+      const isBuiltIn = (ROADMAP_IDS as readonly string[]).includes(roadmapId);
+      const now = new Date().toISOString();
+
+      let notFound = false;
+      let savedRecord: CustomRoadmap | null = null;
+
+      const { data } = await mutateDB((current) => {
+        const list = [...(current.customRoadmaps ?? [])];
+        const idx = list.findIndex((r) => r.id === roadmapId);
+
+        if (idx >= 0) {
+          const prev = list[idx]!;
+          const updated: CustomRoadmap = {
+            ...prev,
+            title: isBuiltIn ? prev.title : (patch.title ?? prev.title),
+            shortTitle: isBuiltIn
+              ? prev.shortTitle
+              : patch.shortTitle !== undefined
+                ? patch.shortTitle.trim() || (patch.title ?? prev.title).slice(0, 40)
+                : prev.shortTitle,
+            description: isBuiltIn
+              ? prev.description
+              : (patch.description ?? prev.description),
+            sections: patch.sections ?? prev.sections,
+            updatedAt: now,
+          };
+          list[idx] = updated;
+          savedRecord = updated;
+          return { next: { ...current, customRoadmaps: list }, result: updated };
+        }
+
+        // Allow attaching extra custom sections onto built-in starter roadmaps
+        if (isBuiltIn) {
+          const created: CustomRoadmap = {
+            id: roadmapId,
+            title: roadmapId,
+            shortTitle: roadmapId,
+            description: '',
+            sections: patch.sections ?? [],
+            createdAt: now,
+            updatedAt: now,
+          };
+          savedRecord = created;
+          return {
+            next: { ...current, customRoadmaps: [...list, created] },
+            result: created,
+          };
+        }
+
+        notFound = true;
+        return { next: current, result: null };
+      });
+
+      if (notFound || !savedRecord) {
+        res.status(404).json({ error: 'Roadmap not found.' });
+        return;
+      }
+
+      res.json({ roadmap: savedRecord, data });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
+
+app.delete(
+  '/api/roadmaps/:roadmapId',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  async (req, res) => {
+    try {
+      const roadmapId = String(req.params.roadmapId ?? '').trim();
+      if (!roadmapId) {
+        res.status(400).json({ error: 'Missing roadmap id.' });
+        return;
+      }
+      if ((ROADMAP_IDS as readonly string[]).includes(roadmapId)) {
+        res.status(400).json({ error: 'Built-in starter roadmaps cannot be deleted.' });
+        return;
+      }
+
+      let notFound = false;
+      const { data } = await mutateDB((current) => {
+        const existingRoadmaps = current.customRoadmaps ?? [];
+        const nextRoadmaps = existingRoadmaps.filter((r) => r.id !== roadmapId);
+        if (nextRoadmaps.length === existingRoadmaps.length) {
+          notFound = true;
+          return { next: current, result: false };
+        }
+        const nextNodes = (current.roadmap ?? []).filter(
+          (item) => item.roadmapId !== roadmapId,
+        );
+        return {
+          next: {
+            ...current,
+            customRoadmaps: nextRoadmaps,
+            roadmap: nextNodes,
+          },
+          result: true,
+        };
+      });
+
+      if (notFound) {
+        res.status(404).json({ error: 'Roadmap not found.' });
+        return;
+      }
+
+      res.json({ deletedId: roadmapId, data });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
+
+// --- Resume Prep Endpoints (atomic Telegram db.json sync) ---
+app.post(
+  '/api/resume-prep/upsert',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  async (req, res) => {
+    try {
+      const validated = resumePrepItemInputSchema.parse(req.body);
+      const now = new Date().toISOString();
+
+      const { data, result } = await mutateDB((current) => {
+        const list = current.resumePrep ?? [];
+        const idx = list.findIndex((item) => item.questionKey === validated.questionKey);
+        if (idx >= 0) {
+          const prev = list[idx]!;
+          const updated: ResumePrepItem = {
+            ...prev,
+            ...validated,
+            id: prev.id,
+            createdAt: prev.createdAt,
+            updatedAt: now,
+          };
+          const nextList = [...list];
+          nextList[idx] = updated;
+          return { next: { ...current, resumePrep: nextList }, result: updated };
+        }
+        const created: ResumePrepItem = {
+          ...validated,
+          id: crypto.randomUUID(),
+          createdAt: now,
+          updatedAt: now,
+        };
+        return {
+          next: { ...current, resumePrep: [created, ...list] },
+          result: created,
+        };
+      });
+
+      res.json({ item: result, data });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
+
+app.post(
+  '/api/resume-prep/reset',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  async (req, res) => {
+    try {
+      const bodySchema = z.object({
+        includeCustom: z.boolean().default(false),
+      });
+      const { includeCustom } = bodySchema.parse(req.body ?? {});
+
+      const { data, result } = await mutateDB((current) => {
+        const existing = current.resumePrep ?? [];
+        const nextList = includeCustom
+          ? []
+          : existing.filter((item) => item.isCustom);
+        return {
+          next: { ...current, resumePrep: nextList },
+          result: existing.length - nextList.length,
+        };
+      });
+
+      res.json({ cleared: result, data });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
+
+app.delete(
+  '/api/resume-prep/:id',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  async (req, res) => {
+    try {
+      const id = String(req.params.id ?? '').trim();
+      if (!id) {
+        res.status(400).json({ error: 'Missing resume prep item id.' });
+        return;
+      }
+
+      let notFound = false;
+      const { data } = await mutateDB((current) => {
+        const list = current.resumePrep ?? [];
+        const filtered = list.filter((item) => item.id !== id);
+        if (filtered.length === list.length) {
+          notFound = true;
+          return { next: current, result: false };
+        }
+        return { next: { ...current, resumePrep: filtered }, result: true };
+      });
+
+      if (notFound) {
+        res.status(404).json({ error: 'Resume prep item not found.' });
+        return;
+      }
+
+      res.json({ deletedId: id, data });
     } catch (err) {
       handleRouteError(res, err);
     }

@@ -4,9 +4,11 @@ import {
   CheckSquare,
   Code2,
   Download,
+  FileCheck2,
   FileSpreadsheet,
   LayoutDashboard,
   LogOut,
+  Map as MapIcon,
   Menu,
   MessageSquareText,
   Moon,
@@ -21,10 +23,15 @@ import {
 } from 'lucide-react';
 import {
   ApiError,
+  bulkUpdateRoadmapStatus,
   bulkUpdateTasks,
   commitSmartAdd,
+  createCustomRoadmap,
   createRecord,
+  deleteCustomRoadmap,
   deleteRecord,
+  deleteResumePrepItem,
+  deleteRoadmapItem,
   downloadDatabaseBackup,
   fetchAuthStatus,
   fetchBootstrap,
@@ -33,15 +40,28 @@ import {
   logoutAllSessions,
   logoutSession,
   refreshAccessToken,
+  resetResumePrep,
+  resetRoadmapTrack,
+  saveCustomRoadmap,
   seedStarterData,
   setUnauthorizedHandler,
   updateRecord,
+  upsertResumePrepItem,
+  upsertRoadmapNode,
   type SmartAddTarget,
 } from './lib/api.ts';
 import {
   createEmptyDatabase,
+  type CustomRoadmap,
+  type CustomRoadmapSection,
   type DatabaseData,
   type EntityKey,
+  type ResumePrepItem,
+  type ResumePrepItemInput,
+  type RoadmapId,
+  type RoadmapItem,
+  type RoadmapItemInput,
+  type RoadmapNodeStatus,
   type Task,
   type TaskInput,
   type TelegramStatus,
@@ -51,6 +71,8 @@ import { DashboardView, type NavSection } from './components/views/DashboardView
 import { TasksView } from './components/views/TasksView.tsx';
 import { DsaView } from './components/views/DsaView.tsx';
 import { InterviewView } from './components/views/InterviewView.tsx';
+import { ResumePrepView } from './components/views/ResumePrepView.tsx';
+import { RoadmapView } from './components/views/RoadmapView.tsx';
 import { JobsView } from './components/views/JobsView.tsx';
 import { HackathonsView } from './components/views/HackathonsView.tsx';
 import { ImportView } from './components/views/ImportView.tsx';
@@ -103,6 +125,22 @@ const NAV_ITEMS: Array<{
     subtitle: 'Flashcards, Q&A notes, confidence levels, and revisit queue.',
     ctaLabel: 'Add Question',
     icon: MessageSquareText,
+  },
+  {
+    id: 'resume-prep',
+    label: 'Resume Prep',
+    title: 'Resume Interview Prep',
+    subtitle: 'Practical tech, project, and experience questions mapped strictly to your attached resumes.',
+    ctaLabel: 'Add Question',
+    icon: FileCheck2,
+  },
+  {
+    id: 'roadmaps',
+    label: 'Roadmaps',
+    title: 'Learning Roadmaps',
+    subtitle: 'Create custom roadmaps or explore starter tracks with sections, topics, and notes synced to Telegram.',
+    ctaLabel: 'New Roadmap',
+    icon: MapIcon,
   },
   {
     id: 'jobs',
@@ -163,6 +201,8 @@ export default function App() {
     jobs: 0,
     hackathons: 0,
   });
+  const [roadmapCreateTrigger, setRoadmapCreateTrigger] = useState(0);
+  const [resumePrepCreateTrigger, setResumePrepCreateTrigger] = useState(0);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -419,6 +459,283 @@ export default function App() {
     [pushToast],
   );
 
+  const handleUpsertRoadmapNode = useCallback(
+    async (input: RoadmapItemInput) => {
+      const prevDb = db;
+      const now = new Date().toISOString();
+      setDb((current) => {
+        const list = current.roadmap ?? [];
+        const idx = list.findIndex(
+          (item) => item.roadmapId === input.roadmapId && item.nodeKey === input.nodeKey,
+        );
+        if (idx >= 0) {
+          const nextList = [...list];
+          nextList[idx] = { ...list[idx]!, ...input, updatedAt: now };
+          return { ...current, roadmap: nextList };
+        }
+        const tempItem: RoadmapItem = {
+          ...input,
+          id: `temp-${Date.now()}`,
+          createdAt: now,
+          updatedAt: now,
+        };
+        return { ...current, roadmap: [tempItem, ...list] };
+      });
+      try {
+        const res = await upsertRoadmapNode(input);
+        setDb(res.data);
+      } catch (err) {
+        setDb(prevDb);
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to save roadmap topic.');
+        }
+        throw err;
+      }
+    },
+    [db, pushToast],
+  );
+
+  const handleBulkRoadmapStatus = useCallback(
+    async (
+      roadmapId: RoadmapId,
+      status: RoadmapNodeStatus,
+      nodes: Array<{
+        nodeKey: string;
+        sectionKey: string;
+        title: string;
+        side: 'left' | 'right' | 'center';
+      }>,
+      message: string,
+    ) => {
+      const prevDb = db;
+      const now = new Date().toISOString();
+      setDb((current) => {
+        const nextList = [...(current.roadmap ?? [])];
+        for (const node of nodes) {
+          const idx = nextList.findIndex(
+            (item) => item.roadmapId === roadmapId && item.nodeKey === node.nodeKey,
+          );
+          if (idx >= 0) {
+            nextList[idx] = { ...nextList[idx]!, status, updatedAt: now };
+          } else {
+            nextList.push({
+              id: `temp-${node.nodeKey}`,
+              roadmapId,
+              nodeKey: node.nodeKey,
+              sectionKey: node.sectionKey,
+              title: node.title,
+              side: node.side,
+              status,
+              priority: 'Medium',
+              resourceUrl: '',
+              notes: '',
+              isCustom: false,
+              hidden: false,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+        }
+        return { ...current, roadmap: nextList };
+      });
+      try {
+        const res = await bulkUpdateRoadmapStatus({ roadmapId, status, nodes });
+        setDb(res.data);
+        pushToast('success', message);
+      } catch (err) {
+        setDb(prevDb);
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to update section.');
+        }
+        throw err;
+      }
+    },
+    [db, pushToast],
+  );
+
+  const handleResetRoadmapTrack = useCallback(
+    async (roadmapId: RoadmapId, includeCustom: boolean) => {
+      try {
+        const res = await resetRoadmapTrack(roadmapId, includeCustom);
+        setDb(res.data);
+        pushToast('success', 'Roadmap track progress reset.');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to reset track.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleDeleteRoadmapItem = useCallback(
+    async (id: string) => {
+      try {
+        const res = await deleteRoadmapItem(id);
+        setDb(res.data);
+        pushToast('success', 'Custom topic deleted.');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to delete topic.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleCreateRoadmap = useCallback(
+    async (payload: {
+      title: string;
+      shortTitle?: string;
+      description?: string;
+      sections?: CustomRoadmapSection[];
+    }): Promise<CustomRoadmap> => {
+      try {
+        const res = await createCustomRoadmap(payload);
+        setDb(res.data);
+        pushToast('success', `Roadmap "${res.roadmap.title}" created.`);
+        return res.roadmap;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to create roadmap.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleUpdateRoadmap = useCallback(
+    async (
+      roadmapId: RoadmapId,
+      patch: {
+        title?: string;
+        shortTitle?: string;
+        description?: string;
+        sections?: CustomRoadmapSection[];
+      },
+      successMessage?: string,
+    ) => {
+      try {
+        const res = await saveCustomRoadmap(roadmapId, patch);
+        setDb(res.data);
+        if (successMessage) {
+          pushToast('success', successMessage);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to update roadmap.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleDeleteRoadmap = useCallback(
+    async (roadmapId: RoadmapId) => {
+      try {
+        const res = await deleteCustomRoadmap(roadmapId);
+        setDb(res.data);
+        pushToast('success', 'Custom roadmap deleted.');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to delete roadmap.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleUpsertResumePrep = useCallback(
+    async (input: ResumePrepItemInput) => {
+      const prevDb = db;
+      const now = new Date().toISOString();
+      setDb((current) => {
+        const list = current.resumePrep ?? [];
+        const idx = list.findIndex((item) => item.questionKey === input.questionKey);
+        if (idx >= 0) {
+          const nextList = [...list];
+          nextList[idx] = { ...list[idx]!, ...input, updatedAt: now };
+          return { ...current, resumePrep: nextList };
+        }
+        const tempItem: ResumePrepItem = {
+          ...input,
+          id: `temp-${Date.now()}`,
+          createdAt: now,
+          updatedAt: now,
+        };
+        return { ...current, resumePrep: [tempItem, ...list] };
+      });
+      try {
+        const res = await upsertResumePrepItem(input);
+        setDb(res.data);
+      } catch (err) {
+        setDb(prevDb);
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to save prep progress.');
+        }
+        throw err;
+      }
+    },
+    [db, pushToast],
+  );
+
+  const handleDeleteResumePrep = useCallback(
+    async (id: string) => {
+      try {
+        const res = await deleteResumePrepItem(id);
+        setDb(res.data);
+        pushToast('success', 'Question deleted.');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to delete question.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleResetResumePrep = useCallback(
+    async (includeCustom: boolean) => {
+      try {
+        const res = await resetResumePrep(includeCustom);
+        setDb(res.data);
+        pushToast('success', 'Resume prep progress reset.');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to reset progress.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
   const handleLogout = async () => {
     await logoutSession();
     setAuthenticated(false);
@@ -459,12 +776,26 @@ export default function App() {
     if (id === 'tasks') return db.tasks.length;
     if (id === 'dsa') return db.dsa.length;
     if (id === 'interview') return db.interview.length;
+    if (id === 'resume-prep') {
+      return (db.resumePrep ?? []).filter((q) => !q.hidden && q.status === 'ready').length;
+    }
+    if (id === 'roadmaps') {
+      return (db.roadmap ?? []).filter((r) => !r.hidden && r.status === 'done').length;
+    }
     if (id === 'jobs') return db.jobs.length;
     if (id === 'hackathons') return db.hackathons.length;
     return null;
   };
 
   const handleHeaderCta = () => {
+    if (section === 'resume-prep') {
+      setResumePrepCreateTrigger((prev) => prev + 1);
+      return;
+    }
+    if (section === 'roadmaps') {
+      setRoadmapCreateTrigger((prev) => prev + 1);
+      return;
+    }
     if (
       section === 'tasks' ||
       section === 'dsa' ||
@@ -726,6 +1057,31 @@ export default function App() {
                   onUpdate={makeUpdate('interview')}
                   onDelete={makeDelete('interview', 'Question')}
                   createTrigger={createTriggers.interview}
+                />
+              )}
+              {section === 'resume-prep' && (
+                <ResumePrepView
+                  items={db.resumePrep ?? []}
+                  connected={Boolean(status?.connected)}
+                  onUpsert={handleUpsertResumePrep}
+                  onDelete={handleDeleteResumePrep}
+                  onReset={handleResetResumePrep}
+                  createTrigger={resumePrepCreateTrigger}
+                />
+              )}
+              {section === 'roadmaps' && (
+                <RoadmapView
+                  items={db.roadmap ?? []}
+                  customRoadmaps={db.customRoadmaps ?? []}
+                  connected={Boolean(status?.connected)}
+                  onUpsertNode={handleUpsertRoadmapNode}
+                  onBulkStatus={handleBulkRoadmapStatus}
+                  onResetTrack={handleResetRoadmapTrack}
+                  onDeleteItem={handleDeleteRoadmapItem}
+                  onCreateRoadmap={handleCreateRoadmap}
+                  onUpdateRoadmap={handleUpdateRoadmap}
+                  onDeleteRoadmap={handleDeleteRoadmap}
+                  createTrigger={roadmapCreateTrigger}
                 />
               )}
               {section === 'jobs' && (

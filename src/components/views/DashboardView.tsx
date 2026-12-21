@@ -36,6 +36,8 @@ export type NavSection =
   | 'tasks'
   | 'dsa'
   | 'interview'
+  | 'resume-prep'
+  | 'roadmaps'
   | 'jobs'
   | 'hackathons'
   | 'import';

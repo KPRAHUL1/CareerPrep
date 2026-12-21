@@ -1,6 +1,14 @@
 import type {
+  CustomRoadmap,
+  CustomRoadmapSection,
   DatabaseData,
   EntityKey,
+  ResumePrepItem,
+  ResumePrepItemInput,
+  RoadmapId,
+  RoadmapItem,
+  RoadmapItemInput,
+  RoadmapNodeStatus,
   TelegramStatus,
 } from './schemas.ts';
 
@@ -416,5 +424,118 @@ export function commitSmartAdd(
   return requestJson('/api/smart-add/commit', {
     method: 'POST',
     body: JSON.stringify({ items }),
+  });
+}
+
+export function upsertRoadmapNode(
+  payload: RoadmapItemInput,
+): Promise<{ item: RoadmapItem; data: DatabaseData }> {
+  return requestJson<{ item: RoadmapItem; data: DatabaseData }>('/api/roadmap/upsert', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function bulkUpdateRoadmapStatus(payload: {
+  roadmapId: RoadmapId;
+  status: RoadmapNodeStatus;
+  nodes: Array<{
+    nodeKey: string;
+    sectionKey: string;
+    title: string;
+    side: 'left' | 'right' | 'center';
+  }>;
+}): Promise<{ updated: number; data: DatabaseData }> {
+  return requestJson('/api/roadmap/bulk-status', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function resetRoadmapTrack(
+  roadmapId: RoadmapId,
+  includeCustom = false,
+): Promise<{ cleared: number; data: DatabaseData }> {
+  return requestJson('/api/roadmap/reset', {
+    method: 'POST',
+    body: JSON.stringify({ roadmapId, includeCustom }),
+  });
+}
+
+export function deleteRoadmapItem(
+  id: string,
+): Promise<{ deletedId: string; data: DatabaseData }> {
+  return requestJson(`/api/roadmap/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function createCustomRoadmap(payload: {
+  title: string;
+  shortTitle?: string;
+  description?: string;
+  sections?: CustomRoadmapSection[];
+}): Promise<{ roadmap: CustomRoadmap; data: DatabaseData }> {
+  return requestJson<{ roadmap: CustomRoadmap; data: DatabaseData }>('/api/roadmaps/create', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function saveCustomRoadmap(
+  roadmapId: RoadmapId,
+  patch: {
+    title?: string;
+    shortTitle?: string;
+    description?: string;
+    sections?: CustomRoadmapSection[];
+  },
+): Promise<{ roadmap: CustomRoadmap; data: DatabaseData }> {
+  return requestJson<{ roadmap: CustomRoadmap; data: DatabaseData }>(
+    `/api/roadmaps/${encodeURIComponent(roadmapId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export function deleteCustomRoadmap(
+  roadmapId: RoadmapId,
+): Promise<{ deletedId: string; data: DatabaseData }> {
+  return requestJson<{ deletedId: string; data: DatabaseData }>(
+    `/api/roadmaps/${encodeURIComponent(roadmapId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+export function upsertResumePrepItem(
+  payload: ResumePrepItemInput,
+): Promise<{ item: ResumePrepItem; data: DatabaseData }> {
+  return requestJson<{ item: ResumePrepItem; data: DatabaseData }>(
+    '/api/resume-prep/upsert',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function resetResumePrep(
+  includeCustom = false,
+): Promise<{ cleared: number; data: DatabaseData }> {
+  return requestJson('/api/resume-prep/reset', {
+    method: 'POST',
+    body: JSON.stringify({ includeCustom }),
+  });
+}
+
+export function deleteResumePrepItem(
+  id: string,
+): Promise<{ deletedId: string; data: DatabaseData }> {
+  return requestJson(`/api/resume-prep/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
   });
 }

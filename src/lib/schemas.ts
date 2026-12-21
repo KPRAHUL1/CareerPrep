@@ -221,12 +221,94 @@ export const hackathonSchema = hackathonInputSchema.extend({
   updatedAt: z.string(),
 });
 
+export const ROADMAP_IDS = [
+  'system-design',
+  'ai-engineer',
+  'software-design-architecture',
+  'backend',
+] as const;
+
+export const ROADMAP_NODE_STATUSES = [
+  'pending',
+  'in_progress',
+  'done',
+  'skip',
+] as const;
+
+export const roadmapItemInputSchema = z.object({
+  roadmapId: z.string().trim().min(1).max(120),
+  nodeKey: z.string().trim().min(1).max(160),
+  sectionKey: z.string().trim().min(1).max(160).default('custom'),
+  title: z.string().trim().min(1, 'Title is required').max(200),
+  side: z.enum(['left', 'right', 'center']).default('right'),
+  status: z.enum(ROADMAP_NODE_STATUSES).default('pending'),
+  priority: z.enum(PRIORITIES).default('Medium'),
+  resourceUrl: safeUrlSchema.default(''),
+  notes: z.string().max(20000).default(''),
+  isCustom: z.boolean().default(false),
+  hidden: z.boolean().default(false),
+});
+
+export const roadmapItemPatchSchema = roadmapItemInputSchema.partial();
+
+export const roadmapItemSchema = roadmapItemInputSchema.extend({
+  id: z.string().min(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const customRoadmapSectionSchema = z.object({
+  key: z.string().trim().min(1).max(160),
+  title: z.string().trim().min(1, 'Section title is required').max(160),
+  subtitle: z.string().max(400).default(''),
+});
+
+export const customRoadmapInputSchema = z.object({
+  id: z.string().trim().min(1).max(120),
+  title: z.string().trim().min(1, 'Roadmap title is required').max(120),
+  shortTitle: z.string().trim().max(60).default(''),
+  description: z.string().max(500).default(''),
+  sections: z.array(customRoadmapSectionSchema).max(60).default([]),
+});
+
+export const customRoadmapSchema = customRoadmapInputSchema.extend({
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const RESUME_PREP_STATUSES = ['todo', 'practicing', 'ready'] as const;
+
+export const resumePrepItemInputSchema = z.object({
+  questionKey: z.string().trim().min(1).max(160),
+  sectionId: z.string().trim().min(1).max(80),
+  topic: z.string().trim().max(80).default('General'),
+  difficulty: z.enum(['Core', 'Deep Dive', 'Trap']).default('Core'),
+  resumeRef: z.string().max(240).default(''),
+  question: z.string().trim().min(1, 'Question is required').max(600),
+  likelyFollowUp: z.string().max(600).default(''),
+  answerDraft: z.string().max(8000).default(''),
+  notes: z.string().max(4000).default(''),
+  status: z.enum(RESUME_PREP_STATUSES).default('todo'),
+  confidence: z.number().int().min(1).max(5).default(3),
+  isCustom: z.boolean().default(false),
+  hidden: z.boolean().default(false),
+});
+
+export const resumePrepItemSchema = resumePrepItemInputSchema.extend({
+  id: z.string().min(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
 export const databaseSchema = z.object({
   tasks: z.array(taskSchema).default([]),
   dsa: z.array(codingProblemSchema).default([]),
   interview: z.array(interviewQuestionSchema).default([]),
   jobs: z.array(jobApplicationSchema).default([]),
   hackathons: z.array(hackathonSchema).default([]),
+  roadmap: z.array(roadmapItemSchema).default([]),
+  customRoadmaps: z.array(customRoadmapSchema).default([]),
+  resumePrep: z.array(resumePrepItemSchema).default([]),
   meta: z
     .object({
       version: z.number().int().default(1),
@@ -252,6 +334,9 @@ export type JobStatus = (typeof JOB_STATUSES)[number];
 export type HackathonPlatform = (typeof HACKATHON_PLATFORMS)[number];
 export type DeploymentStatus = (typeof DEPLOYMENT_STATUSES)[number];
 export type SubmissionStatus = (typeof SUBMISSION_STATUSES)[number];
+export type BuiltInRoadmapId = (typeof ROADMAP_IDS)[number];
+export type RoadmapId = string;
+export type RoadmapNodeStatus = (typeof ROADMAP_NODE_STATUSES)[number];
 
 export type Task = z.infer<typeof taskSchema>;
 export type TaskInput = z.infer<typeof taskInputSchema>;
@@ -263,6 +348,14 @@ export type JobApplication = z.infer<typeof jobApplicationSchema>;
 export type JobApplicationInput = z.infer<typeof jobApplicationInputSchema>;
 export type Hackathon = z.infer<typeof hackathonSchema>;
 export type HackathonInput = z.infer<typeof hackathonInputSchema>;
+export type RoadmapItem = z.infer<typeof roadmapItemSchema>;
+export type RoadmapItemInput = z.infer<typeof roadmapItemInputSchema>;
+export type CustomRoadmapSection = z.infer<typeof customRoadmapSectionSchema>;
+export type CustomRoadmap = z.infer<typeof customRoadmapSchema>;
+export type CustomRoadmapInput = z.infer<typeof customRoadmapInputSchema>;
+export type ResumePrepStatus = (typeof RESUME_PREP_STATUSES)[number];
+export type ResumePrepItem = z.infer<typeof resumePrepItemSchema>;
+export type ResumePrepItemInput = z.infer<typeof resumePrepItemInputSchema>;
 export type DatabaseData = z.infer<typeof databaseSchema>;
 
 export const ENTITY_KEYS = [
@@ -293,6 +386,9 @@ export function createEmptyDatabase(): DatabaseData {
     interview: [],
     jobs: [],
     hackathons: [],
+    roadmap: [],
+    customRoadmaps: [],
+    resumePrep: [],
     meta: {
       version: 1,
       lastSyncedAt: null,

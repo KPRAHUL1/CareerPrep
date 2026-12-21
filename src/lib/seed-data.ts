@@ -274,6 +274,9 @@ A chain of microtasks that keeps queueing more microtasks can starve rendering a
         updatedAt: now,
       },
     ],
+    roadmap: [],
+    customRoadmaps: [],
+    resumePrep: [],
     meta: {
       version: 1,
       lastSyncedAt: now,
