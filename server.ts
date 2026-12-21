@@ -20,6 +20,8 @@ import {
   jobApplicationPatchSchema,
   ROADMAP_IDS,
   ROADMAP_NODE_STATUSES,
+  prepSheetEntryInputSchema,
+  prepSheetEntryPatchSchema,
   resumePrepItemInputSchema,
   roadmapItemInputSchema,
   savedSiteInputSchema,
@@ -29,6 +31,7 @@ import {
   type CustomRoadmap,
   type DatabaseData,
   type EntityKey,
+  type PrepSheetEntry,
   type ResumePrepItem,
   type RoadmapItem,
   type SavedSite,
@@ -1080,6 +1083,7 @@ app.post('/api/seed', requireAuth, requireCsrfHeaderOnMutations, async (req, res
             customRoadmaps: current.customRoadmaps ?? [],
             resumePrep: current.resumePrep ?? [],
             savedSites: current.savedSites ?? [],
+            prepSheet: current.prepSheet ?? [],
           },
           result: {
             seeded: true,
@@ -1916,6 +1920,191 @@ app.delete('/api/sites/:id', requireAuth, requireCsrfHeaderOnMutations, async (r
     }
 
     res.json({ deletedId: id, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// --- Prep Sheet Tracker Endpoints (atomic Telegram db.json sync) ---
+app.post('/api/prep-sheet', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const validated = prepSheetEntryInputSchema.parse(req.body);
+    const now = new Date().toISOString();
+    const record: PrepSheetEntry = {
+      ...validated,
+      id: crypto.randomUUID(),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const { data } = await mutateDB((current) => ({
+      next: {
+        ...current,
+        prepSheet: [...(current.prepSheet ?? []), record],
+      },
+      result: record,
+    }));
+
+    res.status(201).json({ item: record, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/prep-sheet/:id', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const id = String(req.params.id ?? '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Missing row id.' });
+      return;
+    }
+    const patch = prepSheetEntryPatchSchema
+      .refine((p) => Object.keys(p).length > 0, { message: 'Patch cannot be empty.' })
+      .parse(req.body);
+    const now = new Date().toISOString();
+
+    let notFound = false;
+    let updatedItem: PrepSheetEntry | null = null;
+    const { data } = await mutateDB((current) => {
+      const list = [...(current.prepSheet ?? [])];
+      const idx = list.findIndex((r) => r.id === id);
+      if (idx === -1) {
+        notFound = true;
+        return { next: current, result: null };
+      }
+      const prev = list[idx]!;
+      const nextItem: PrepSheetEntry = {
+        ...prev,
+        ...patch,
+        id: prev.id,
+        createdAt: prev.createdAt,
+        updatedAt: now,
+      };
+      list[idx] = nextItem;
+      updatedItem = nextItem;
+      return { next: { ...current, prepSheet: list }, result: nextItem };
+    });
+
+    if (notFound || !updatedItem) {
+      res.status(404).json({ error: 'Prep sheet row not found.' });
+      return;
+    }
+
+    res.json({ item: updatedItem, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/prep-sheet/:id', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const id = String(req.params.id ?? '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Missing row id.' });
+      return;
+    }
+
+    let notFound = false;
+    const { data } = await mutateDB((current) => {
+      const list = current.prepSheet ?? [];
+      const filtered = list.filter((r) => r.id !== id);
+      if (filtered.length === list.length) {
+        notFound = true;
+        return { next: current, result: false };
+      }
+      return { next: { ...current, prepSheet: filtered }, result: true };
+    });
+
+    if (notFound) {
+      res.status(404).json({ error: 'Prep sheet row not found.' });
+      return;
+    }
+
+    res.json({ deletedId: id, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/prep-sheet/bulk-import', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const bodySchema = z.object({
+      rows: z.array(prepSheetEntryInputSchema).min(1).max(500),
+      mode: z.enum(['append', 'replace']).default('append'),
+    });
+    const { rows, mode } = bodySchema.parse(req.body);
+    const now = new Date().toISOString();
+    const created: PrepSheetEntry[] = rows.map((row) => ({
+      ...row,
+      id: crypto.randomUUID(),
+      createdAt: now,
+      updatedAt: now,
+    }));
+
+    const { data } = await mutateDB((current) => ({
+      next: {
+        ...current,
+        prepSheet: mode === 'replace' ? created : [...(current.prepSheet ?? []), ...created],
+      },
+      result: created.length,
+    }));
+
+    res.status(201).json({ imported: created.length, mode, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/prep-sheet/bulk-update', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const bodySchema = z.object({
+      ids: z.array(z.string().min(1)).min(1).max(500),
+      patch: prepSheetEntryPatchSchema.refine((p) => Object.keys(p).length > 0, {
+        message: 'Patch cannot be empty.',
+      }),
+    });
+    const { ids, patch } = bodySchema.parse(req.body);
+    const idSet = new Set(ids);
+    const now = new Date().toISOString();
+    let updatedCount = 0;
+
+    const { data } = await mutateDB((current) => {
+      const nextList = (current.prepSheet ?? []).map((row) => {
+        if (!idSet.has(row.id)) return row;
+        updatedCount += 1;
+        return { ...row, ...patch, id: row.id, createdAt: row.createdAt, updatedAt: now };
+      });
+      return { next: { ...current, prepSheet: nextList }, result: updatedCount };
+    });
+
+    res.json({ updated: updatedCount, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/prep-sheet/bulk-delete', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const bodySchema = z.object({
+      ids: z.array(z.string().min(1)).min(1).max(500),
+    });
+    const { ids } = bodySchema.parse(req.body);
+    const idSet = new Set(ids);
+    let deletedCount = 0;
+
+    const { data } = await mutateDB((current) => {
+      const list = current.prepSheet ?? [];
+      const nextList = list.filter((row) => {
+        if (idSet.has(row.id)) {
+          deletedCount += 1;
+          return false;
+        }
+        return true;
+      });
+      return { next: { ...current, prepSheet: nextList }, result: deletedCount };
+    });
+
+    res.json({ deleted: deletedCount, data });
   } catch (err) {
     handleRouteError(res, err);
   }

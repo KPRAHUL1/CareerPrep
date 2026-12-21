@@ -34,6 +34,7 @@ import {
 export type NavSection =
   | 'dashboard'
   | 'tasks'
+  | 'prep-sheet'
   | 'dsa'
   | 'interview'
   | 'resume-prep'

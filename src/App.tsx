@@ -19,18 +19,24 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  Table2,
   Trophy,
   X,
 } from 'lucide-react';
 import {
   ApiError,
+  bulkDeletePrepSheet,
+  bulkImportPrepSheet,
+  bulkUpdatePrepSheet,
   bulkUpdateRoadmapStatus,
   bulkUpdateTasks,
   commitSmartAdd,
   createCustomRoadmap,
+  createPrepSheetRow,
   createRecord,
   createSavedSite,
   deleteCustomRoadmap,
+  deletePrepSheetRow,
   deleteRecord,
   deleteResumePrepItem,
   deleteRoadmapItem,
@@ -50,6 +56,7 @@ import {
   saveCustomRoadmap,
   seedStarterData,
   setUnauthorizedHandler,
+  updatePrepSheetRow,
   updateRecord,
   updateSavedSite,
   upsertResumePrepItem,
@@ -62,6 +69,8 @@ import {
   type CustomRoadmapSection,
   type DatabaseData,
   type EntityKey,
+  type PrepSheetEntry,
+  type PrepSheetEntryInput,
   type ResumePrepItem,
   type ResumePrepItemInput,
   type RoadmapId,
@@ -84,6 +93,7 @@ import { RoadmapView } from './components/views/RoadmapView.tsx';
 import { JobsView } from './components/views/JobsView.tsx';
 import { HackathonsView } from './components/views/HackathonsView.tsx';
 import { SitesView } from './components/views/SitesView.tsx';
+import { PrepSheetView } from './components/views/PrepSheetView.tsx';
 import { ImportView } from './components/views/ImportView.tsx';
 import { SetupModal } from './components/views/SetupModal.tsx';
 import { SessionsModal } from './components/views/SessionsModal.tsx';
@@ -118,6 +128,14 @@ const NAV_ITEMS: Array<{
     subtitle: 'Day-to-day execution tracker synced with Telegram db.json.',
     ctaLabel: 'New Task',
     icon: CheckSquare,
+  },
+  {
+    id: 'prep-sheet',
+    label: 'Prep Sheet',
+    title: 'Prep Tracker Sheet',
+    subtitle: 'Editable daily spreadsheet synced to Telegram — update cells, statuses, days, and CSV exports.',
+    ctaLabel: 'Add Row',
+    icon: Table2,
   },
   {
     id: 'dsa',
@@ -221,6 +239,7 @@ export default function App() {
   const [roadmapCreateTrigger, setRoadmapCreateTrigger] = useState(0);
   const [resumePrepCreateTrigger, setResumePrepCreateTrigger] = useState(0);
   const [sitesCreateTrigger, setSitesCreateTrigger] = useState(0);
+  const [prepSheetCreateTrigger, setPrepSheetCreateTrigger] = useState(0);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -845,6 +864,137 @@ export default function App() {
     [pushToast],
   );
 
+  const handleCreatePrepRow = useCallback(
+    async (input: PrepSheetEntryInput) => {
+      try {
+        const res = await createPrepSheetRow(input);
+        setDb(res.data);
+        pushToast('success', `Added row to ${res.item.dayLabel}.`);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to add row.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleUpdatePrepRow = useCallback(
+    async (id: string, patch: Partial<PrepSheetEntryInput>) => {
+      const prevDb = db;
+      const now = new Date().toISOString();
+      setDb((current) => ({
+        ...current,
+        prepSheet: (current.prepSheet ?? []).map((row): PrepSheetEntry =>
+          row.id === id ? { ...row, ...patch, updatedAt: now } : row,
+        ),
+      }));
+      try {
+        const res = await updatePrepSheetRow(id, patch);
+        setDb(res.data);
+      } catch (err) {
+        setDb(prevDb);
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to update row.');
+        }
+        throw err;
+      }
+    },
+    [db, pushToast],
+  );
+
+  const handleDeletePrepRow = useCallback(
+    async (id: string) => {
+      try {
+        const res = await deletePrepSheetRow(id);
+        setDb(res.data);
+        pushToast('success', 'Row deleted.');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to delete row.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleBulkImportPrepSheet = useCallback(
+    async (rows: PrepSheetEntryInput[], mode: 'append' | 'replace') => {
+      try {
+        const res = await bulkImportPrepSheet(rows, mode);
+        setDb(res.data);
+        pushToast(
+          'success',
+          `${mode === 'replace' ? 'Loaded' : 'Added'} ${res.imported} row${
+            res.imported === 1 ? '' : 's'
+          } into Prep Sheet.`,
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to import sheet.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleBulkUpdatePrepSheet = useCallback(
+    async (ids: string[], patch: Partial<PrepSheetEntryInput>, successMessage: string) => {
+      const prevDb = db;
+      const idSet = new Set(ids);
+      const now = new Date().toISOString();
+      setDb((current) => ({
+        ...current,
+        prepSheet: (current.prepSheet ?? []).map((row) =>
+          idSet.has(row.id) ? { ...row, ...patch, updatedAt: now } : row,
+        ),
+      }));
+      try {
+        const res = await bulkUpdatePrepSheet(ids, patch);
+        setDb(res.data);
+        pushToast('success', successMessage);
+      } catch (err) {
+        setDb(prevDb);
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to update rows.');
+        }
+        throw err;
+      }
+    },
+    [db, pushToast],
+  );
+
+  const handleBulkDeletePrepSheet = useCallback(
+    async (ids: string[], successMessage: string) => {
+      try {
+        const res = await bulkDeletePrepSheet(ids);
+        setDb(res.data);
+        pushToast('success', successMessage);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to delete day.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
   const handleLogout = async () => {
     await logoutSession();
     setAuthenticated(false);
@@ -883,6 +1033,7 @@ export default function App() {
 
   const countForNav = (id: NavSection): number | null => {
     if (id === 'tasks') return db.tasks.length;
+    if (id === 'prep-sheet') return (db.prepSheet ?? []).length;
     if (id === 'dsa') return db.dsa.length;
     if (id === 'interview') return db.interview.length;
     if (id === 'resume-prep') {
@@ -898,6 +1049,10 @@ export default function App() {
   };
 
   const handleHeaderCta = () => {
+    if (section === 'prep-sheet') {
+      setPrepSheetCreateTrigger((prev) => prev + 1);
+      return;
+    }
     if (section === 'sites') {
       setSitesCreateTrigger((prev) => prev + 1);
       return;
@@ -1153,6 +1308,19 @@ export default function App() {
                   onBulkUpdate={handleBulkUpdateTasks}
                   onDelete={makeDelete('tasks', 'Task')}
                   createTrigger={createTriggers.tasks}
+                />
+              )}
+              {section === 'prep-sheet' && (
+                <PrepSheetView
+                  rows={db.prepSheet ?? []}
+                  connected={Boolean(status?.connected)}
+                  onCreate={handleCreatePrepRow}
+                  onUpdate={handleUpdatePrepRow}
+                  onDelete={handleDeletePrepRow}
+                  onBulkImport={handleBulkImportPrepSheet}
+                  onBulkUpdate={handleBulkUpdatePrepSheet}
+                  onBulkDelete={handleBulkDeletePrepSheet}
+                  createTrigger={prepSheetCreateTrigger}
                 />
               )}
               {section === 'dsa' && (

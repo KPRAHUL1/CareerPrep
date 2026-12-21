@@ -3,6 +3,8 @@ import type {
   CustomRoadmapSection,
   DatabaseData,
   EntityKey,
+  PrepSheetEntry,
+  PrepSheetEntryInput,
   ResumePrepItem,
   ResumePrepItemInput,
   RoadmapId,
@@ -642,3 +644,63 @@ export function deleteSavedSite(
     method: 'DELETE',
   });
 }
+
+export function createPrepSheetRow(
+  payload: PrepSheetEntryInput,
+): Promise<{ item: PrepSheetEntry; data: DatabaseData }> {
+  return requestJson<{ item: PrepSheetEntry; data: DatabaseData }>('/api/prep-sheet', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePrepSheetRow(
+  id: string,
+  patch: Partial<PrepSheetEntryInput>,
+): Promise<{ item: PrepSheetEntry; data: DatabaseData }> {
+  return requestJson<{ item: PrepSheetEntry; data: DatabaseData }>(
+    `/api/prep-sheet/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export function deletePrepSheetRow(
+  id: string,
+): Promise<{ deletedId: string; data: DatabaseData }> {
+  return requestJson(`/api/prep-sheet/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function bulkImportPrepSheet(
+  rows: PrepSheetEntryInput[],
+  mode: 'append' | 'replace' = 'append',
+): Promise<{ imported: number; mode: string; data: DatabaseData }> {
+  return requestJson('/api/prep-sheet/bulk-import', {
+    method: 'POST',
+    body: JSON.stringify({ rows, mode }),
+  });
+}
+
+export function bulkUpdatePrepSheet(
+  ids: string[],
+  patch: Partial<PrepSheetEntryInput>,
+): Promise<{ updated: number; data: DatabaseData }> {
+  return requestJson('/api/prep-sheet/bulk-update', {
+    method: 'POST',
+    body: JSON.stringify({ ids, patch }),
+  });
+}
+
+export function bulkDeletePrepSheet(
+  ids: string[],
+): Promise<{ deleted: number; data: DatabaseData }> {
+  return requestJson('/api/prep-sheet/bulk-delete', {
+    method: 'POST',
+    body: JSON.stringify({ ids }),
+  });
+}
+

@@ -278,6 +278,7 @@ A chain of microtasks that keeps queueing more microtasks can starve rendering a
     customRoadmaps: [],
     resumePrep: [],
     savedSites: [],
+    prepSheet: [],
     meta: {
       version: 1,
       lastSyncedAt: now,

@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
+  Check,
+  Copy,
   ExternalLink,
   FolderPlus,
   LayoutGrid,
@@ -195,6 +197,44 @@ export function SitesView({
   // Delete confirmation
   const [deleteTarget, setDeleteTarget] = useState<SavedSite | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Clipboard copy feedback
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const handleCopyUrl = async (site: SavedSite) => {
+    const safeUrl = toSafeHref(site.url) ?? site.url.trim();
+    if (!safeUrl) return;
+    let copied = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(safeUrl);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = safeUrl;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedId(site.id);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1800);
+    }
+  };
 
   const lastTriggerRef = useRef(createTrigger);
 
@@ -477,15 +517,40 @@ export function SitesView({
             </button>
           </div>
           {safeUrl && (
-            <a
-              href={safeUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap"
-            >
-              Open
-              <ExternalLink className="w-3 h-3" />
-            </a>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => void handleCopyUrl(site)}
+                title="Copy link to clipboard"
+                aria-label={`Copy link for ${site.name}`}
+                className={`inline-flex items-center gap-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  copiedId === site.id
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400'
+                }`}
+              >
+                {copiedId === site.id ? (
+                  <>
+                    <Check className="w-3 h-3" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3" />
+                    Copy
+                  </>
+                )}
+              </button>
+              <a
+                href={safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap"
+              >
+                Open
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
           )}
         </div>
       </div>
@@ -767,6 +832,29 @@ export function SitesView({
                       {site.notes || '—'}
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap text-right space-x-3">
+                      {safeUrl && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUrl(site)}
+                          className={`inline-flex items-center gap-1 text-xs font-medium cursor-pointer ${
+                            copiedId === site.id
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-indigo-600 dark:text-indigo-400 hover:underline'
+                          }`}
+                        >
+                          {copiedId === site.id ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => openEditModal(site)}

@@ -342,6 +342,38 @@ export const savedSiteSchema = savedSiteInputSchema.extend({
   updatedAt: z.string(),
 });
 
+export const PREP_SHEET_CATEGORIES = [
+  'DSA',
+  'Backend / DB',
+  'React / Next.js',
+  'Blog Post',
+  'Behavioral / Mock',
+  'AI / RAG',
+  'Github',
+  'Interview Prep',
+] as const;
+
+export const PREP_SHEET_STATUSES = ['To Do', 'In Progress', 'Done'] as const;
+
+export const prepSheetEntryInputSchema = z.object({
+  dayLabel: z.string().trim().min(1, 'Day label is required').max(40).default('TD-1'),
+  date: isoDateString.default(''),
+  category: z.string().trim().min(1, 'Category is required').max(60).default('DSA'),
+  task: z.string().trim().max(400).default(''),
+  priority: z.enum(PRIORITIES).default('High'),
+  status: z.enum(PREP_SHEET_STATUSES).default('To Do'),
+  done: z.boolean().default(false),
+  notes: z.string().max(4000).default(''),
+});
+
+export const prepSheetEntryPatchSchema = prepSheetEntryInputSchema.partial();
+
+export const prepSheetEntrySchema = prepSheetEntryInputSchema.extend({
+  id: z.string().min(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
 export const databaseSchema = z.object({
   tasks: z.array(taskSchema).default([]),
   dsa: z.array(codingProblemSchema).default([]),
@@ -352,6 +384,7 @@ export const databaseSchema = z.object({
   customRoadmaps: z.array(customRoadmapSchema).default([]),
   resumePrep: z.array(resumePrepItemSchema).default([]),
   savedSites: z.array(savedSiteSchema).default([]),
+  prepSheet: z.array(prepSheetEntrySchema).default([]),
   meta: z
     .object({
       version: z.number().int().default(1),
@@ -402,6 +435,10 @@ export type ResumePrepItemInput = z.infer<typeof resumePrepItemInputSchema>;
 export type SiteCategory = (typeof SITE_CATEGORIES)[number];
 export type SavedSite = z.infer<typeof savedSiteSchema>;
 export type SavedSiteInput = z.infer<typeof savedSiteInputSchema>;
+export type PrepSheetCategory = (typeof PREP_SHEET_CATEGORIES)[number];
+export type PrepSheetStatus = (typeof PREP_SHEET_STATUSES)[number];
+export type PrepSheetEntry = z.infer<typeof prepSheetEntrySchema>;
+export type PrepSheetEntryInput = z.infer<typeof prepSheetEntryInputSchema>;
 export type DatabaseData = z.infer<typeof databaseSchema>;
 
 export const ENTITY_KEYS = [
@@ -436,6 +473,7 @@ export function createEmptyDatabase(): DatabaseData {
     customRoadmaps: [],
     resumePrep: [],
     savedSites: [],
+    prepSheet: [],
     meta: {
       version: 1,
       lastSyncedAt: null,
