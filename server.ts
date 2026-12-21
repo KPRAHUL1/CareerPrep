@@ -54,14 +54,49 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT ?? 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-// --- Professional Access + Rotating Refresh Token Auth ---
-// Signing secret reads from env with an in-memory CSPRNG fallback.
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// --- Persistent Restart-Safe Access + Sliding Refresh Token Auth ---
+const DATA_DIR = path.join(__dirname, '.data');
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+const SECRET_FILE = path.join(DATA_DIR, 'session-secret');
+
+function resolveSessionSecret(): string {
+  const fromEnv = (process.env.SESSION_SECRET ?? '').trim();
+  if (fromEnv.length >= 16) return fromEnv;
+
+  // Derive deterministically from configured server secrets so sessions stay
+  // valid across container recycles / Cloud Run restarts with ephemeral disks.
+  const envSeed = [
+    (process.env.APP_PASSWORD ?? '').trim(),
+    (process.env.TELEGRAM_BOT_TOKEN ?? '').trim(),
+  ]
+    .filter(Boolean)
+    .join('::');
+  if (envSeed) {
+    return crypto
+      .createHmac('sha256', envSeed)
+      .update('careeros-persistent-session-key-v1')
+      .digest('hex');
+  }
+
+  try {
+    if (fs.existsSync(SECRET_FILE)) {
+      const saved = fs.readFileSync(SECRET_FILE, 'utf-8').trim();
+      if (saved.length >= 32) return saved;
+    }
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(SECRET_FILE, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const SESSION_SECRET = resolveSessionSecret();
 const ACCESS_COOKIE_NAME = 'ccc_access';
 const REFRESH_COOKIE_NAME = 'ccc_refresh';
-const ACCESS_TTL_MS = 15 * 60 * 1000; // 15 minutes
-const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-const ROTATION_GRACE_MS = 10_000; // Allow brief parallel tab refreshes
+const ACCESS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const REFRESH_TTL_MS = 180 * 24 * 60 * 60 * 1000; // 180 days (sliding renewal)
 
 // Brute-force protection on login
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -79,9 +114,6 @@ let isShuttingDown = false;
 
 interface SessionRecord {
   id: string;
-  refreshHash: string;
-  previousHash: string | null;
-  rotatedAt: number;
   device: string;
   createdAt: string;
   lastUsedAt: string;
@@ -89,7 +121,71 @@ interface SessionRecord {
   revoked: boolean;
 }
 
+interface PersistedAuthState {
+  revokedBefore: number;
+  revokedIds: Record<string, number>; // sid -> expiresAt
+  sessions: SessionRecord[];
+}
+
 const sessions = new Map<string, SessionRecord>();
+const revokedSessionIds = new Map<string, number>();
+let revokedBefore = 0;
+
+function loadAuthState(): void {
+  try {
+    if (!fs.existsSync(SESSIONS_FILE)) return;
+    const raw = fs.readFileSync(SESSIONS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<PersistedAuthState>;
+    const now = Date.now();
+    if (typeof parsed.revokedBefore === 'number') {
+      revokedBefore = parsed.revokedBefore;
+    }
+    if (parsed.revokedIds && typeof parsed.revokedIds === 'object') {
+      for (const [sid, exp] of Object.entries(parsed.revokedIds)) {
+        if (typeof exp === 'number' && exp > now) {
+          revokedSessionIds.set(sid, exp);
+        }
+      }
+    }
+    if (Array.isArray(parsed.sessions)) {
+      for (const rec of parsed.sessions) {
+        if (rec && rec.id && !rec.revoked && rec.expiresAt > now) {
+          sessions.set(rec.id, rec);
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupt or missing local session cache; signed tokens still work.
+  }
+}
+
+let persistTimer: NodeJS.Timeout | null = null;
+function schedulePersistAuthState(): void {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    try {
+      const now = Date.now();
+      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+      const revokedIdsObj: Record<string, number> = {};
+      for (const [sid, exp] of revokedSessionIds.entries()) {
+        if (exp > now) revokedIdsObj[sid] = exp;
+      }
+      const payload: PersistedAuthState = {
+        revokedBefore,
+        revokedIds: revokedIdsObj,
+        sessions: Array.from(sessions.values()).filter((s) => !s.revoked && s.expiresAt > now),
+      };
+      fs.writeFileSync(SESSIONS_FILE, JSON.stringify(payload), { mode: 0o600 });
+    } catch {
+      // Ephemeral read-only filesystems can ignore disk persistence safely.
+    }
+  }, 150);
+  persistTimer.unref();
+}
+
+loadAuthState();
+
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
 const smartAddRateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -142,27 +238,47 @@ function summarizeUserAgent(uaHeader: string | undefined): string {
   return `${browser} · ${os}`;
 }
 
+function isSessionRevoked(sid: string, iat: number): boolean {
+  if (iat <= revokedBefore) return true;
+  if (revokedSessionIds.has(sid)) return true;
+  const existing = sessions.get(sid);
+  if (existing && (existing.revoked || existing.expiresAt <= Date.now())) return true;
+  return false;
+}
+
+function revokeSessionId(sid: string): void {
+  sessions.delete(sid);
+  revokedSessionIds.set(sid, Date.now() + REFRESH_TTL_MS);
+  schedulePersistAuthState();
+}
+
 function pruneExpiredSessions(): void {
   const now = Date.now();
+  let changed = false;
   for (const [id, rec] of sessions.entries()) {
     if (rec.revoked || rec.expiresAt <= now) {
       sessions.delete(id);
+      changed = true;
     }
   }
+  for (const [id, exp] of revokedSessionIds.entries()) {
+    if (exp <= now) {
+      revokedSessionIds.delete(id);
+      changed = true;
+    }
+  }
+  if (changed) schedulePersistAuthState();
 }
 
-function signAccessToken(sessionId: string): string {
-  const now = Date.now();
-  const exp = now + ACCESS_TTL_MS;
-  const payload = Buffer.from(
-    JSON.stringify({ typ: 'access', sid: sessionId, iat: now, exp }),
-    'utf-8',
-  ).toString('base64url');
+function signTokenPayload(data: Record<string, unknown>): string {
+  const payload = Buffer.from(JSON.stringify(data), 'utf-8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-function verifyAccessToken(token: string | undefined): { sid: string } | null {
+function verifySignedPayload(
+  token: string | undefined,
+): Record<string, unknown> | null {
   if (!token) return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -177,70 +293,115 @@ function verifyAccessToken(token: string | undefined): { sid: string } | null {
   }
 
   try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
-      typ?: string;
-      sid?: string;
-      exp?: number;
-    };
-    if (parsed.typ !== 'access' || !parsed.sid || typeof parsed.exp !== 'number') {
-      return null;
-    }
-    if (parsed.exp <= Date.now()) return null;
-
-    const session = sessions.get(parsed.sid);
-    if (!session || session.revoked || session.expiresAt <= Date.now()) {
-      return null;
-    }
-    return { sid: parsed.sid };
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as Record<
+      string,
+      unknown
+    >;
+    return parsed;
   } catch {
     return null;
   }
 }
 
-function generateRefreshCookieValue(sessionId: string): {
-  rawToken: string;
-  cookieValue: string;
-  hash: string;
-} {
-  const rawToken = crypto.randomBytes(32).toString('base64url');
-  const hash = sha256Hex(rawToken);
-  return { rawToken, cookieValue: `${sessionId}.${rawToken}`, hash };
+function signAccessToken(sessionId: string): string {
+  const now = Date.now();
+  return signTokenPayload({
+    typ: 'access',
+    sid: sessionId,
+    iat: now,
+    exp: now + ACCESS_TTL_MS,
+  });
 }
 
-function parseRefreshCookieValue(value: string | undefined): { sid: string; rawToken: string } | null {
-  if (!value) return null;
-  const idx = value.indexOf('.');
-  if (idx <= 0 || idx >= value.length - 1) return null;
-  return { sid: value.slice(0, idx), rawToken: value.slice(idx + 1) };
+function signRefreshToken(sessionId: string, device: string): string {
+  const now = Date.now();
+  return signTokenPayload({
+    typ: 'refresh',
+    sid: sessionId,
+    dev: device,
+    iat: now,
+    exp: now + REFRESH_TTL_MS,
+  });
+}
+
+function ensureSessionRecord(sid: string, device: string, iat: number, exp: number): SessionRecord {
+  const nowIso = new Date().toISOString();
+  const existing = sessions.get(sid);
+  if (existing) {
+    existing.lastUsedAt = nowIso;
+    existing.expiresAt = Math.max(existing.expiresAt, exp);
+    return existing;
+  }
+  const hydrated: SessionRecord = {
+    id: sid,
+    device: device || 'Browser',
+    createdAt: new Date(iat).toISOString(),
+    lastUsedAt: nowIso,
+    expiresAt: exp,
+    revoked: false,
+  };
+  sessions.set(sid, hydrated);
+  schedulePersistAuthState();
+  return hydrated;
+}
+
+function verifyAccessToken(token: string | undefined): { sid: string } | null {
+  const parsed = verifySignedPayload(token);
+  if (!parsed) return null;
+  if (parsed.typ !== 'access' || typeof parsed.sid !== 'string' || typeof parsed.exp !== 'number') {
+    return null;
+  }
+  const iat = typeof parsed.iat === 'number' ? parsed.iat : 0;
+  if (parsed.exp <= Date.now()) return null;
+  if (isSessionRevoked(parsed.sid, iat)) return null;
+  ensureSessionRecord(parsed.sid, 'Browser', iat || Date.now(), parsed.exp);
+  return { sid: parsed.sid };
+}
+
+function verifyRefreshToken(
+  token: string | undefined,
+): { sid: string; dev: string; iat: number; exp: number } | null {
+  const parsed = verifySignedPayload(token);
+  if (!parsed) return null;
+  if (
+    parsed.typ !== 'refresh' ||
+    typeof parsed.sid !== 'string' ||
+    typeof parsed.exp !== 'number'
+  ) {
+    return null;
+  }
+  const iat = typeof parsed.iat === 'number' ? parsed.iat : 0;
+  if (parsed.exp <= Date.now()) return null;
+  if (isSessionRevoked(parsed.sid, iat)) return null;
+  const dev = typeof parsed.dev === 'string' && parsed.dev ? parsed.dev : 'Browser';
+  return { sid: parsed.sid, dev, iat: iat || Date.now(), exp: parsed.exp };
 }
 
 function createSession(req: Request): {
   session: SessionRecord;
   accessToken: string;
-  refreshCookieValue: string;
+  refreshToken: string;
 } {
   pruneExpiredSessions();
   const id = crypto.randomUUID();
-  const now = new Date();
-  const { cookieValue, hash } = generateRefreshCookieValue(id);
+  const now = Date.now();
+  const device = summarizeUserAgent(req.headers['user-agent']);
 
   const session: SessionRecord = {
     id,
-    refreshHash: hash,
-    previousHash: null,
-    rotatedAt: 0,
-    device: summarizeUserAgent(req.headers['user-agent']),
-    createdAt: now.toISOString(),
-    lastUsedAt: now.toISOString(),
-    expiresAt: now.getTime() + REFRESH_TTL_MS,
+    device,
+    createdAt: new Date(now).toISOString(),
+    lastUsedAt: new Date(now).toISOString(),
+    expiresAt: now + REFRESH_TTL_MS,
     revoked: false,
   };
   sessions.set(id, session);
+  schedulePersistAuthState();
 
   return {
     session,
     accessToken: signAccessToken(id),
-    refreshCookieValue: cookieValue,
+    refreshToken: signRefreshToken(id, device),
   };
 }
 
@@ -281,7 +442,7 @@ function setAuthCookies(
   req: Request,
   res: Response,
   accessToken: string,
-  refreshCookieValue: string,
+  refreshToken: string,
 ): void {
   const securePart = isHttpsRequest(req) ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
   const accessMaxAge = Math.floor(ACCESS_TTL_MS / 1000);
@@ -293,7 +454,7 @@ function setAuthCookies(
   );
   appendSetCookie(
     res,
-    `${REFRESH_COOKIE_NAME}=${encodeURIComponent(refreshCookieValue)}; Path=/api/auth; Max-Age=${refreshMaxAge}; HttpOnly${securePart}`,
+    `${REFRESH_COOKIE_NAME}=${encodeURIComponent(refreshToken)}; Path=/; Max-Age=${refreshMaxAge}; HttpOnly${securePart}`,
   );
 }
 
@@ -305,8 +466,20 @@ function clearAuthCookies(req: Request, res: Response): void {
   );
   appendSetCookie(
     res,
+    `${REFRESH_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly${securePart}`,
+  );
+  appendSetCookie(
+    res,
     `${REFRESH_COOKIE_NAME}=; Path=/api/auth; Max-Age=0; HttpOnly${securePart}`,
   );
+}
+
+function extractRefreshToken(req: Request): string | undefined {
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[REFRESH_COOKIE_NAME]) return cookies[REFRESH_COOKIE_NAME];
+  const headerVal = req.headers['x-refresh-token'];
+  if (typeof headerVal === 'string' && headerVal.trim()) return headerVal.trim();
+  return undefined;
 }
 
 function extractBearerToken(req: Request): string | undefined {
@@ -534,7 +707,7 @@ function corsMiddleware(req: Request, res: Response, next: NextFunction): void {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Requested-With, X-Request-Id',
+        'Content-Type, Authorization, X-Requested-With, X-Request-Id, X-Refresh-Token',
       );
       res.setHeader('Access-Control-Max-Age', '600');
       res.status(204).end();
@@ -698,25 +871,20 @@ app.use('/api', apiRateLimiter);
 
 app.use(express.json({ limit: '5mb' }));
 
-// --- Auth Endpoints (Access + Rotating Refresh Tokens) ---
+// --- Auth Endpoints (Persistent Access + Sliding Refresh Tokens) ---
 app.get('/api/auth/status', (req, res) => {
   const enabled = isAuthEnabled();
   if (!enabled) {
     res.json({ authEnabled: false, authenticated: true, hasRefreshSession: false });
     return;
   }
-  const verified = verifyAccessToken(extractAccessToken(req));
-  const cookies = parseCookies(req.headers.cookie);
-  const parsedRefresh = parseRefreshCookieValue(cookies[REFRESH_COOKIE_NAME]);
-  const refreshSession = parsedRefresh ? sessions.get(parsedRefresh.sid) : undefined;
-  const hasRefreshSession = Boolean(
-    refreshSession && !refreshSession.revoked && refreshSession.expiresAt > Date.now(),
-  );
+  const verifiedAccess = verifyAccessToken(extractAccessToken(req));
+  const verifiedRefresh = verifyRefreshToken(extractRefreshToken(req));
   res.json({
     authEnabled: true,
-    authenticated: Boolean(verified),
-    hasRefreshSession,
-    sessionId: verified?.sid ?? null,
+    authenticated: Boolean(verifiedAccess),
+    hasRefreshSession: Boolean(verifiedRefresh),
+    sessionId: verifiedAccess?.sid ?? verifiedRefresh?.sid ?? null,
   });
 });
 
@@ -748,11 +916,12 @@ app.post('/api/auth/login', requireCsrfHeaderOnMutations, (req, res) => {
   }
 
   clearLoginAttempts(ip);
-  const { session, accessToken, refreshCookieValue } = createSession(req);
-  setAuthCookies(req, res, accessToken, refreshCookieValue);
+  const { session, accessToken, refreshToken } = createSession(req);
+  setAuthCookies(req, res, accessToken, refreshToken);
   res.json({
     authenticated: true,
     accessToken,
+    refreshToken,
     expiresIn: Math.floor(ACCESS_TTL_MS / 1000),
     sessionId: session.id,
   });
@@ -763,74 +932,45 @@ app.post('/api/auth/refresh', requireCsrfHeaderOnMutations, (req, res) => {
     res.json({ authenticated: true });
     return;
   }
-  const cookies = parseCookies(req.headers.cookie);
-  const parsed = parseRefreshCookieValue(cookies[REFRESH_COOKIE_NAME]);
-  if (!parsed) {
+  const incoming = extractRefreshToken(req);
+  const verified = verifyRefreshToken(incoming);
+  if (!verified) {
     clearAuthCookies(req, res);
-    res.status(401).json({ error: 'No active refresh session.', code: 'REFRESH_EXPIRED' });
+    res.status(401).json({ error: 'Session expired. Please sign in again.', code: 'REFRESH_EXPIRED' });
     return;
   }
 
-  const session = sessions.get(parsed.sid);
-  if (!session || session.revoked || session.expiresAt <= Date.now()) {
-    clearAuthCookies(req, res);
-    res.status(401).json({ error: 'Refresh session expired.', code: 'REFRESH_EXPIRED' });
-    return;
-  }
+  const device = summarizeUserAgent(req.headers['user-agent']) || verified.dev;
+  const nextRefreshToken = signRefreshToken(verified.sid, device);
+  const nextAccessToken = signAccessToken(verified.sid);
+  ensureSessionRecord(verified.sid, device, verified.iat, Date.now() + REFRESH_TTL_MS);
 
-  const presentedHash = sha256Hex(parsed.rawToken);
-  const matchesCurrent = safeEqualHex(presentedHash, session.refreshHash);
-  const matchesGrace =
-    session.previousHash !== null &&
-    Date.now() - session.rotatedAt < ROTATION_GRACE_MS &&
-    safeEqualHex(presentedHash, session.previousHash);
-
-  if (!matchesCurrent && !matchesGrace) {
-    // Possible refresh token reuse — revoke this session immediately for safety.
-    session.revoked = true;
-    sessions.delete(session.id);
-    clearAuthCookies(req, res);
-    res.status(401).json({ error: 'Session invalidated. Please sign in again.', code: 'TOKEN_REUSE' });
-    return;
-  }
-
-  // Rotate refresh token when presented with current hash
-  let nextRefreshCookieValue = `${session.id}.${parsed.rawToken}`;
-  if (matchesCurrent) {
-    const next = generateRefreshCookieValue(session.id);
-    session.previousHash = session.refreshHash;
-    session.refreshHash = next.hash;
-    session.rotatedAt = Date.now();
-    session.expiresAt = Date.now() + REFRESH_TTL_MS;
-    nextRefreshCookieValue = next.cookieValue;
-  }
-
-  session.lastUsedAt = new Date().toISOString();
-  const accessToken = signAccessToken(session.id);
-  setAuthCookies(req, res, accessToken, nextRefreshCookieValue);
-
+  setAuthCookies(req, res, nextAccessToken, nextRefreshToken);
   res.json({
     authenticated: true,
-    accessToken,
+    accessToken: nextAccessToken,
+    refreshToken: nextRefreshToken,
     expiresIn: Math.floor(ACCESS_TTL_MS / 1000),
-    sessionId: session.id,
+    sessionId: verified.sid,
   });
 });
 
 app.post('/api/auth/logout', requireCsrfHeaderOnMutations, (req, res) => {
-  const verified = verifyAccessToken(extractAccessToken(req));
-  const cookies = parseCookies(req.headers.cookie);
-  const parsedRefresh = parseRefreshCookieValue(cookies[REFRESH_COOKIE_NAME]);
+  const verifiedAccess = verifyAccessToken(extractAccessToken(req));
+  const verifiedRefresh = verifyRefreshToken(extractRefreshToken(req));
 
-  if (verified?.sid) sessions.delete(verified.sid);
-  if (parsedRefresh?.sid) sessions.delete(parsedRefresh.sid);
+  if (verifiedAccess?.sid) revokeSessionId(verifiedAccess.sid);
+  if (verifiedRefresh?.sid) revokeSessionId(verifiedRefresh.sid);
 
   clearAuthCookies(req, res);
   res.json({ ok: true });
 });
 
 app.post('/api/auth/logout-all', requireAuth, requireCsrfHeaderOnMutations, (req, res) => {
+  revokedBefore = Date.now();
   sessions.clear();
+  revokedSessionIds.clear();
+  schedulePersistAuthState();
   clearAuthCookies(req, res);
   res.json({ ok: true });
 });
@@ -857,7 +997,7 @@ app.delete('/api/auth/sessions/:sessionId', requireAuth, requireCsrfHeaderOnMuta
     res.status(404).json({ error: 'Session not found.' });
     return;
   }
-  sessions.delete(sessionId);
+  revokeSessionId(sessionId);
   if (sessionId === req.sessionId) {
     clearAuthCookies(req, res);
   }

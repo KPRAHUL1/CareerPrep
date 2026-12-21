@@ -27,9 +27,33 @@ const DEFAULT_HEADERS: Record<string, string> = {
   'X-Requested-With': 'CommandCenter',
 };
 
-// Short-lived access token kept strictly in JS memory (never localStorage/sessionStorage).
-// Long-lived session persistence is handled by the HttpOnly rotating refresh cookie.
-let accessToken: string | null = null;
+const ACCESS_STORAGE_KEY = 'ccc_access_token';
+const REFRESH_STORAGE_KEY = 'ccc_refresh_token';
+
+function readStoredToken(key: string): string | null {
+  try {
+    const val = window.localStorage.getItem(key);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(key: string, value: string | null): void {
+  try {
+    if (value && value.trim()) {
+      window.localStorage.setItem(key, value.trim());
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage quota/privacy restrictions; HttpOnly cookies still apply.
+  }
+}
+
+// Primary auth uses HttpOnly cookies; localStorage fallback ensures sessions
+// persist seamlessly across reloads & preview iframes where third-party cookies are blocked.
+let accessToken: string | null = typeof window !== 'undefined' ? readStoredToken(ACCESS_STORAGE_KEY) : null;
 let refreshTimer: number | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
 let unauthorizedHandler: (() => void) | null = null;
@@ -47,14 +71,16 @@ function clearRefreshTimer(): void {
 function scheduleProactiveRefresh(expiresInSec?: number): void {
   clearRefreshTimer();
   if (!expiresInSec || expiresInSec <= 60) return;
-  const delayMs = Math.max(15_000, (expiresInSec - 60) * 1000);
+  // Clamp setTimeout delay below 32-bit signed int max (~24.8 days) and renew at least every 6 hours.
+  const targetMs = Math.min(6 * 60 * 60 * 1000, Math.max(60_000, (expiresInSec - 300) * 1000));
   refreshTimer = window.setTimeout(() => {
     void refreshAccessToken();
-  }, delayMs);
+  }, targetMs);
 }
 
 export function setAccessToken(token: string | null, expiresInSec?: number): void {
   accessToken = token && token.trim() ? token.trim() : null;
+  writeStoredToken(ACCESS_STORAGE_KEY, accessToken);
   if (accessToken && expiresInSec) {
     scheduleProactiveRefresh(expiresInSec);
   } else {
@@ -62,9 +88,23 @@ export function setAccessToken(token: string | null, expiresInSec?: number): voi
   }
 }
 
+export function setRefreshToken(token: string | null): void {
+  writeStoredToken(REFRESH_STORAGE_KEY, token);
+}
+
+export function hasStoredRefreshToken(): boolean {
+  return Boolean(readStoredToken(REFRESH_STORAGE_KEY));
+}
+
 export function clearAccessToken(): void {
   accessToken = null;
+  writeStoredToken(ACCESS_STORAGE_KEY, null);
   clearRefreshTimer();
+}
+
+export function clearAllTokens(): void {
+  clearAccessToken();
+  writeStoredToken(REFRESH_STORAGE_KEY, null);
 }
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
@@ -88,35 +128,49 @@ function buildHeaders(extra?: HeadersInit, hasJsonBody = false): Headers {
 export interface AuthTokenResponse {
   authenticated: boolean;
   accessToken?: string;
+  refreshToken?: string;
   expiresIn?: number;
   sessionId?: string;
 }
 
 /**
  * Single-flight silent refresh: if multiple requests hit 401 simultaneously,
- * only one POST /api/auth/refresh rotates the cookie and renews the access token.
+ * only one POST /api/auth/refresh renews both the cookie and local fallback token.
  */
 export async function refreshAccessToken(): Promise<boolean> {
   if (refreshInFlight) return refreshInFlight;
 
   const task = (async () => {
     try {
+      const headers = buildHeaders();
+      const storedRefresh = readStoredToken(REFRESH_STORAGE_KEY);
+      if (storedRefresh) {
+        headers.set('X-Refresh-Token', storedRefresh);
+      }
       const res = await fetch('/api/auth/refresh', {
         method: 'POST',
-        headers: buildHeaders(),
+        headers,
         credentials: 'include',
       });
+      if (res.status === 401) {
+        clearAllTokens();
+        return false;
+      }
       if (!res.ok) {
-        clearAccessToken();
+        // Transient server error or restart — keep stored tokens and retry later.
         return false;
       }
       const payload = (await res.json()) as AuthTokenResponse;
       if (payload.authenticated && payload.accessToken) {
         setAccessToken(payload.accessToken, payload.expiresIn);
+        if (payload.refreshToken) {
+          setRefreshToken(payload.refreshToken);
+        }
         return true;
       }
       return Boolean(payload.authenticated);
     } catch {
+      // Transient network hiccup — do NOT sign out the user!
       return false;
     } finally {
       refreshInFlight = null;
@@ -233,18 +287,26 @@ export async function loginWithPassword(password: string): Promise<AuthTokenResp
   if (result.accessToken) {
     setAccessToken(result.accessToken, result.expiresIn);
   }
+  if (result.refreshToken) {
+    setRefreshToken(result.refreshToken);
+  }
   return result;
 }
 
 export async function logoutSession(): Promise<{ ok: boolean }> {
   try {
+    const headers: Record<string, string> = {};
+    const storedRefresh = readStoredToken(REFRESH_STORAGE_KEY);
+    if (storedRefresh) {
+      headers['X-Refresh-Token'] = storedRefresh;
+    }
     return await requestJson<{ ok: boolean }>(
       '/api/auth/logout',
-      { method: 'POST' },
+      { method: 'POST', headers },
       { skipUnauthorizedCallback: true, skipRefreshRetry: true },
     );
   } finally {
-    clearAccessToken();
+    clearAllTokens();
   }
 }
 
@@ -252,7 +314,7 @@ export async function logoutAllSessions(): Promise<{ ok: boolean }> {
   try {
     return await requestJson<{ ok: boolean }>('/api/auth/logout-all', { method: 'POST' });
   } finally {
-    clearAccessToken();
+    clearAllTokens();
   }
 }
 

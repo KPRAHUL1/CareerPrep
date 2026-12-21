@@ -36,6 +36,7 @@ import {
   fetchAuthStatus,
   fetchBootstrap,
   fetchTelegramStatus,
+  hasStoredRefreshToken,
   importRows,
   logoutAllSessions,
   logoutSession,
@@ -279,8 +280,8 @@ export default function App() {
         setAuthEnabled(auth.authEnabled);
 
         let isAuthed = auth.authenticated;
-        // Silently exchange rotating 30-day refresh cookie for a fresh 15-min access token
-        if (auth.authEnabled && !isAuthed && auth.hasRefreshSession) {
+        // Silently renew using either the HttpOnly cookie or local iframe-safe refresh token
+        if (auth.authEnabled && !isAuthed && (auth.hasRefreshSession || hasStoredRefreshToken())) {
           isAuthed = await refreshAccessToken();
         }
         if (!active) return;
@@ -301,6 +302,20 @@ export default function App() {
       active = false;
     };
   }, [loadWorkspace]);
+
+  // Keep session alive seamlessly when waking laptop or returning to the tab
+  useEffect(() => {
+    if (!authEnabled || !authenticated) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshAccessToken();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [authEnabled, authenticated]);
 
   const handleSeed = useCallback(async () => {
     setSeeding(true);
