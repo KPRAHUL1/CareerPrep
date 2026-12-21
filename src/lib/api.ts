@@ -532,6 +532,15 @@ export function resetResumePrep(
   });
 }
 
+export function restoreHiddenResumePrep(): Promise<{
+  restored: number;
+  data: DatabaseData;
+}> {
+  return requestJson('/api/resume-prep/restore-hidden', {
+    method: 'POST',
+  });
+}
+
 export function deleteResumePrepItem(
   id: string,
 ): Promise<{ deletedId: string; data: DatabaseData }> {

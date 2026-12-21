@@ -45,6 +45,7 @@ interface ResumePrepViewProps {
   onUpsert: (input: ResumePrepItemInput) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onReset: (includeCustom: boolean) => Promise<void>;
+  onRestoreHidden: () => Promise<void>;
   createTrigger: number;
 }
 
@@ -63,6 +64,8 @@ interface ResolvedQuestion {
   isCustom: boolean;
   hidden: boolean;
   itemId?: string;
+  kind: 'qa' | 'lab';
+  stage?: number;
 }
 
 const STATUS_META: Record<
@@ -98,11 +101,13 @@ export function ResumePrepView({
   onUpsert,
   onDelete,
   onReset,
+  onRestoreHidden,
   createTrigger,
 }: ResumePrepViewProps) {
   const [activeSection, setActiveSection] = useState<'all' | ResumePrepSectionId>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | ResumePrepStatus>('all');
   const [difficultyFilter, setDifficultyFilter] = useState<'all' | ResumePrepDifficulty>('all');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'qa' | 'lab'>('all');
   const [search, setSearch] = useState('');
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const [quizMode, setQuizMode] = useState(true);
@@ -111,13 +116,21 @@ export function ResumePrepView({
   const [resumeOpen, setResumeOpen] = useState(false);
   const [selectedResumeId, setSelectedResumeId] = useState<(typeof RESUME_FILES)[number]['id']>('swe');
 
-  // Reset confirmation
+  // Reset & Delete confirmation
   const [resetOpen, setResetOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ResolvedQuestion | null>(null);
+  const [deletingTarget, setDeletingTarget] = useState(false);
+  const [restoringHidden, setRestoringHidden] = useState(false);
 
   // Slide-over Edit / My Answer Drawer
   const [editing, setEditing] = useState<ResolvedQuestion | null>(null);
   const [draftQuestion, setDraftQuestion] = useState('');
+  const [draftSectionId, setDraftSectionId] = useState<string>('experience');
+  const [draftTopic, setDraftTopic] = useState('');
+  const [draftDifficulty, setDraftDifficulty] = useState<ResumePrepDifficulty>('Core');
+  const [draftResumeRef, setDraftResumeRef] = useState('');
+  const [draftFollowUp, setDraftFollowUp] = useState('');
   const [draftStatus, setDraftStatus] = useState<ResumePrepStatus>('todo');
   const [draftConfidence, setDraftConfidence] = useState(3);
   const [draftAnswer, setDraftAnswer] = useState('');
@@ -154,6 +167,11 @@ export function ResumePrepView({
     });
   }
 
+  const hiddenCount = useMemo(
+    () => items.filter((item) => item.hidden && !item.isCustom).length,
+    [items],
+  );
+
   const allQuestions = useMemo<ResolvedQuestion[]>(() => {
     const savedMap = new Map<string, ResumePrepItem>();
     const customList: ResolvedQuestion[] = [];
@@ -176,6 +194,7 @@ export function ResumePrepView({
             isCustom: true,
             hidden: false,
             itemId: item.id,
+            kind: item.resumeRef.toLowerCase().includes('lab') ? 'lab' : 'qa',
           });
         }
       } else {
@@ -187,7 +206,7 @@ export function ResumePrepView({
       const saved = savedMap.get(q.key);
       return {
         key: q.key,
-        sectionId: q.sectionId,
+        sectionId: saved?.sectionId ?? q.sectionId,
         topic: saved?.topic ?? q.topic,
         difficulty: saved?.difficulty ?? q.difficulty,
         resumeRef: saved?.resumeRef ?? q.resumeRef,
@@ -200,6 +219,8 @@ export function ResumePrepView({
         isCustom: false,
         hidden: saved?.hidden ?? false,
         itemId: saved?.id,
+        kind: q.kind ?? 'qa',
+        stage: q.stage,
       };
     }).filter((q) => !q.hidden);
 
@@ -211,15 +232,17 @@ export function ResumePrepView({
     let practicing = 0;
     let todo = 0;
     let trapCount = 0;
+    let labCount = 0;
     for (const q of allQuestions) {
       if (q.status === 'ready') ready += 1;
       else if (q.status === 'practicing') practicing += 1;
       else todo += 1;
       if (q.difficulty === 'Trap') trapCount += 1;
+      if (q.kind === 'lab') labCount += 1;
     }
     const total = allQuestions.length;
     const pct = total > 0 ? Math.round((ready / total) * 100) : 0;
-    return { total, ready, practicing, todo, trapCount, pct };
+    return { total, ready, practicing, todo, trapCount, labCount, pct };
   }, [allQuestions]);
 
   const sectionCounts = useMemo(() => {
@@ -244,13 +267,14 @@ export function ResumePrepView({
       if (activeSection !== 'all' && q.sectionId !== activeSection) return false;
       if (statusFilter !== 'all' && q.status !== statusFilter) return false;
       if (difficultyFilter !== 'all' && q.difficulty !== difficultyFilter) return false;
+      if (typeFilter !== 'all' && q.kind !== typeFilter) return false;
       if (query) {
         const hay = `${q.question} ${q.topic} ${q.resumeRef} ${q.likelyFollowUp} ${q.answerDraft} ${q.notes}`.toLowerCase();
         if (!hay.includes(query)) return false;
       }
       return true;
     });
-  }, [allQuestions, activeSection, statusFilter, difficultyFilter, query]);
+  }, [allQuestions, activeSection, statusFilter, difficultyFilter, typeFilter, query]);
 
   const activeResume =
     RESUME_FILES.find((r) => r.id === selectedResumeId) ?? RESUME_FILES[0];
@@ -321,6 +345,11 @@ export function ResumePrepView({
   const openEditor = (q: ResolvedQuestion) => {
     setEditing(q);
     setDraftQuestion(q.question);
+    setDraftSectionId(q.sectionId);
+    setDraftTopic(q.topic);
+    setDraftDifficulty(q.difficulty);
+    setDraftResumeRef(q.resumeRef);
+    setDraftFollowUp(q.likelyFollowUp);
     setDraftStatus(q.status);
     setDraftConfidence(q.confidence);
     setDraftAnswer(q.answerDraft);
@@ -335,12 +364,12 @@ export function ResumePrepView({
     try {
       await onUpsert({
         questionKey: editing.key,
-        sectionId: editing.sectionId,
-        topic: editing.topic,
-        difficulty: editing.difficulty,
-        resumeRef: editing.resumeRef,
+        sectionId: draftSectionId,
+        topic: draftTopic.trim() || 'General',
+        difficulty: draftDifficulty,
+        resumeRef: draftResumeRef.trim(),
         question: draftQuestion.trim(),
-        likelyFollowUp: editing.likelyFollowUp,
+        likelyFollowUp: draftFollowUp.trim(),
         answerDraft: draftAnswer,
         notes: draftNotes,
         status: draftStatus,
@@ -356,34 +385,52 @@ export function ResumePrepView({
     }
   };
 
-  const handleDeleteOrHide = async () => {
-    if (!editing) return;
-    setSavingEdit(true);
+  const performDeleteOrHide = async (target: ResolvedQuestion) => {
+    if (target.isCustom && target.itemId) {
+      await onDelete(target.itemId);
+    } else {
+      await onUpsert({
+        questionKey: target.key,
+        sectionId: target.sectionId,
+        topic: target.topic,
+        difficulty: target.difficulty,
+        resumeRef: target.resumeRef,
+        question: target.question,
+        likelyFollowUp: target.likelyFollowUp,
+        answerDraft: target.answerDraft,
+        notes: target.notes,
+        status: target.status,
+        confidence: target.confidence,
+        isCustom: false,
+        hidden: true,
+      });
+    }
+  };
+
+  const handleConfirmDeleteTarget = async () => {
+    if (!deleteTarget) return;
+    setDeletingTarget(true);
     try {
-      if (editing.isCustom && editing.itemId) {
-        await onDelete(editing.itemId);
-      } else {
-        await onUpsert({
-          questionKey: editing.key,
-          sectionId: editing.sectionId,
-          topic: editing.topic,
-          difficulty: editing.difficulty,
-          resumeRef: editing.resumeRef,
-          question: editing.question,
-          likelyFollowUp: editing.likelyFollowUp,
-          answerDraft: editing.answerDraft,
-          notes: editing.notes,
-          status: editing.status,
-          confidence: editing.confidence,
-          isCustom: false,
-          hidden: true,
-        });
+      await performDeleteOrHide(deleteTarget);
+      setDeleteTarget(null);
+      if (editing?.key === deleteTarget.key) {
+        setEditing(null);
       }
-      setEditing(null);
     } catch {
       // Handled upstream
     } finally {
-      setSavingEdit(false);
+      setDeletingTarget(false);
+    }
+  };
+
+  const handleRestoreHiddenClick = async () => {
+    setRestoringHidden(true);
+    try {
+      await onRestoreHidden();
+    } catch {
+      // Handled upstream
+    } finally {
+      setRestoringHidden(false);
     }
   };
 
@@ -526,6 +573,9 @@ export function ResumePrepView({
               {stats.practicing} Practicing
             </span>
             <span>{stats.todo} Left</span>
+            <span className="text-sky-700 dark:text-sky-400">
+              {stats.labCount} Backend Labs
+            </span>
             <span className="text-amber-700 dark:text-amber-400">
               {stats.trapCount} Trap Qs
             </span>
@@ -627,17 +677,57 @@ export function ResumePrepView({
                 );
               })}
             </div>
+
+            <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0f141c]">
+              {(
+                [
+                  { id: 'all', label: 'All Types' },
+                  { id: 'qa', label: 'Interview Q&A' },
+                  { id: 'lab', label: 'Backend Labs' },
+                ] as const
+              ).map((opt) => {
+                const active = typeFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setTypeFilter(opt.id)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-white dark:bg-[#1a2230] text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          {activeSection !== 'all' && (
-            <button
-              type="button"
-              onClick={() => setActiveSection('all')}
-              className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline self-start lg:self-auto cursor-pointer"
-            >
-              Show all sections
-            </button>
-          )}
+          <div className="flex items-center gap-3 self-start lg:self-auto shrink-0">
+            {hiddenCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleRestoreHiddenClick()}
+                disabled={restoringHidden || !connected}
+                className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                {restoringHidden
+                  ? 'Restoring...'
+                  : `Restore ${hiddenCount} deleted`}
+              </button>
+            )}
+            {activeSection !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setActiveSection('all')}
+                className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Show all sections
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
@@ -771,7 +861,18 @@ export function ResumePrepView({
                         className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
                       >
                         <Pencil className="w-3 h-3" />
-                        {q.notes.trim() ? 'Edit Answer & Notes' : 'Personalize Answer'}
+                        {q.notes.trim() ? 'Edit' : 'Edit / Notes'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(q)}
+                        disabled={!connected}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50 cursor-pointer"
+                        title={q.isCustom ? 'Delete question' : 'Remove question from list'}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Delete
                       </button>
 
                       {!isPracticing && !isReady && (
@@ -904,6 +1005,59 @@ export function ResumePrepView({
               />
             </Field>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field label="Section">
+                <select
+                  value={draftSectionId}
+                  onChange={(e) => setDraftSectionId(e.target.value)}
+                  className={`${selectClass} w-full`}
+                >
+                  {RESUME_PREP_SECTIONS.map((sec) => (
+                    <option key={sec.id} value={sec.id}>
+                      {sec.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Difficulty">
+                <select
+                  value={draftDifficulty}
+                  onChange={(e) => setDraftDifficulty(e.target.value as ResumePrepDifficulty)}
+                  className={`${selectClass} w-full`}
+                >
+                  <option value="Core">Core</option>
+                  <option value="Deep Dive">Deep Dive</option>
+                  <option value="Trap">Trap</option>
+                </select>
+              </Field>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field label="Topic">
+                <input
+                  value={draftTopic}
+                  onChange={(e) => setDraftTopic(e.target.value)}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Source / Stage Reference">
+                <input
+                  value={draftResumeRef}
+                  onChange={(e) => setDraftResumeRef(e.target.value)}
+                  className={inputClass}
+                />
+              </Field>
+            </div>
+
+            <Field label="Likely Follow-Up">
+              <input
+                value={draftFollowUp}
+                onChange={(e) => setDraftFollowUp(e.target.value)}
+                placeholder="Optional follow-up question..."
+                className={inputClass}
+              />
+            </Field>
+
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -964,12 +1118,12 @@ export function ResumePrepView({
             <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
               <button
                 type="button"
-                onClick={() => void handleDeleteOrHide()}
+                onClick={() => setDeleteTarget(editing)}
                 disabled={savingEdit || !connected}
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                {editing.isCustom ? 'Delete question' : 'Hide question'}
+                {editing.isCustom ? 'Delete question' : 'Remove from list'}
               </button>
               <div className="flex items-center gap-2">
                 <button
@@ -1159,6 +1313,27 @@ export function ResumePrepView({
         message="This clears Ready/Practicing statuses, confidence ratings, and edited answers for built-in resume questions (your custom added questions will be kept)."
         confirmLabel={resetting ? 'Resetting...' : 'Reset Progress'}
         busy={resetting}
+      />
+
+      {/* Delete / Remove Question Confirmation */}
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => !deletingTarget && setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDeleteTarget()}
+        title={deleteTarget?.isCustom ? 'Delete this question?' : 'Remove this question?'}
+        message={
+          deleteTarget?.isCustom
+            ? 'This permanently deletes your custom question from Telegram db.json.'
+            : 'This removes the question from your Resume Prep list (you can restore removed built-in questions anytime).'
+        }
+        confirmLabel={
+          deletingTarget
+            ? 'Deleting...'
+            : deleteTarget?.isCustom
+              ? 'Delete Question'
+              : 'Remove Question'
+        }
+        busy={deletingTarget}
       />
     </div>
   );

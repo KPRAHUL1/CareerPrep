@@ -42,6 +42,7 @@ import {
   refreshAccessToken,
   resetResumePrep,
   resetRoadmapTrack,
+  restoreHiddenResumePrep,
   saveCustomRoadmap,
   seedStarterData,
   setUnauthorizedHandler,
@@ -736,6 +737,21 @@ export default function App() {
     [pushToast],
   );
 
+  const handleRestoreHiddenResumePrep = useCallback(async () => {
+    try {
+      const res = await restoreHiddenResumePrep();
+      setDb(res.data);
+      pushToast('success', `Restored ${res.restored} removed question${res.restored === 1 ? '' : 's'}.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        pushToast('info', 'Session expired — please sign in and try again.');
+      } else {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to restore questions.');
+      }
+      throw err;
+    }
+  }, [pushToast]);
+
   const handleLogout = async () => {
     await logoutSession();
     setAuthenticated(false);
@@ -1066,6 +1082,7 @@ export default function App() {
                   onUpsert={handleUpsertResumePrep}
                   onDelete={handleDeleteResumePrep}
                   onReset={handleResetResumePrep}
+                  onRestoreHidden={handleRestoreHiddenResumePrep}
                   createTrigger={resumePrepCreateTrigger}
                 />
               )}

@@ -27,6 +27,8 @@ export interface ResumePrepBankItem {
   question: string;
   likelyFollowUp: string;
   modelAnswer: string;
+  kind?: 'qa' | 'lab';
+  stage?: number;
 }
 
 export const RESUME_FILES = [
@@ -75,24 +77,24 @@ export const RESUME_PREP_SECTIONS: ResumePrepSectionMeta[] = [
   },
   {
     id: 'node-payments',
-    label: 'Node.js, APIs & Payments',
-    shortLabel: 'Node & APIs',
-    subtitle: 'Event loop, Express architecture, Socket.IO live updates, and Razorpay/Stripe webhooks.',
-    resumeSkills: 'Node.js · Express · Socket.IO · Razorpay/Stripe',
+    label: 'Node.js, NestJS, APIs & Payments',
+    shortLabel: 'Node & Backend',
+    subtitle: 'Event loop, Express, NestJS, JWT/RBAC, Streams, Socket.IO, queues, and Razorpay/Stripe webhooks.',
+    resumeSkills: 'Node.js · Express · NestJS · Socket.IO · Payments',
   },
   {
     id: 'databases',
     label: 'PostgreSQL, Prisma & MongoDB',
     shortLabel: 'Databases',
-    subtitle: 'Indexes, transactions, N+1 prevention, Prisma migrations, pooling, and SQL vs MongoDB.',
-    resumeSkills: 'PostgreSQL · Prisma ORM · SQL · MongoDB',
+    subtitle: 'Indexes, transactions, N+1 prevention, cursor pagination, MongoDB schema design, and aggregations.',
+    resumeSkills: 'PostgreSQL · Prisma ORM · MongoDB · Mongoose',
   },
   {
     id: 'devops-cdn',
     label: 'Docker, K8s, AWS & CDN',
     shortLabel: 'DevOps & CDN',
-    subtitle: 'Containers, Kubernetes basics, API gateways, CI/CD pipelines, and BunnyCDN performance.',
-    resumeSkills: 'Docker · Kubernetes · AWS · CI/CD · BunnyCDN',
+    subtitle: 'Docker Compose stacks, mini-microservices, Kubernetes, CI/CD pipelines, and BunnyCDN performance.',
+    resumeSkills: 'Docker · Kubernetes · Nginx · AWS · BunnyCDN',
   },
   {
     id: 'system-design',
@@ -730,5 +732,241 @@ export const RESUME_PREP_BANK: ResumePrepBankItem[] = [
     likelyFollowUp: 'What is the time complexity of `array.find()` inside a loop vs building a `Map` first?',
     modelAnswer:
       '- **Hash Map (`Map`/`Set`):** Joining order items to product lookup by `id` in **O(n + m)** instead of nested `array.find()` **O(n × m)**; deduplicating Socket.IO bus IDs and checking active rooms in **O(1)**.\n- **Debounce vs Throttle:** **Debounce** search bar API calls (wait until user stops typing 300ms); **Throttle** GPS/scroll/resize updates (emit at most once every 1–2s).\n- **Queue / Priority:** Processing retry jobs or ordering events by timestamp.\n- **Interview prep tip:** Alongside this resume prep, keep practicing LeetCode Mediums for Arrays/HashMaps, Sliding Window, Two Pointers, Binary Search, Trees/BFS-DFS, and basic DP in your **DSA Sheet**!',
+  },
+
+  // ===================== STAGE 1: NODE.JS & EXPRESS PRACTICAL LABS =====================
+  {
+    key: 'lab:s1-crud-pagination',
+    sectionId: 'node-payments',
+    topic: 'Express.js · Stage 1',
+    difficulty: 'Core',
+    kind: 'lab',
+    stage: 1,
+    resumeRef: 'Backend Lab · Stage 1 (Node.js & Express)',
+    question:
+      'Build a Task / Product CRUD API with Pagination, Filtering & Sorting (`GET /api/products?category=laptop&minPrice=500&page=1&limit=10&sort=-price`, `POST`, `PATCH`, `DELETE`).',
+    likelyFollowUp: 'How do you prevent SQL/NoSQL injection from user-controlled `sort` or `limit` query params?',
+    modelAnswer:
+      '**What to build:**\n- `GET /api/products?category=laptop&minPrice=500&page=1&limit=10&sort=-price`\n- `POST /api/products`, `PATCH /api/products/:id`, `DELETE /api/products/:id`\n\n**Key concepts to master:**\n- **`req.query` vs `req.params` vs `req.body`:** Filters/pagination live in `req.query`, resource IDs in `req.params`, create/update payloads in `req.body`.\n- **HTTP status codes:** `200 OK` (GET/PATCH), `201 Created` (POST), `400 Bad Request` (validation error), `404 Not Found` (missing ID).\n- **Centralized 4-arg error middleware:** `(err, req, res, next)` returning consistent JSON `{ error }` without leaking stack traces in production.\n- **Safety tip:** Whitelist allowed `sort` fields (`price`, `createdAt`) and clamp `limit` (e.g., max `100`).',
+  },
+  {
+    key: 'lab:s1-jwt-rbac',
+    sectionId: 'node-payments',
+    topic: 'Auth & RBAC · Stage 1',
+    difficulty: 'Deep Dive',
+    kind: 'lab',
+    stage: 1,
+    resumeRef: 'Backend Lab · Stage 1 (Node.js & Express)',
+    question:
+      'Build a JWT Authentication & Role-Based Access Control (RBAC) API (`POST /auth/register`, `/auth/login`, `/auth/refresh`, `DELETE /admin/users/:id`).',
+    likelyFollowUp: 'What happens if a stolen refresh token is reused after rotation?',
+    modelAnswer:
+      '**What to build:**\n- `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh`, and admin-only `DELETE /admin/users/:id`.\n\n**Key concepts to master:**\n- **Password hashing:** `bcrypt` (cost factor 10–12) — never store plain passwords or use MD5/SHA256.\n- **Dual-token session:** Short-lived **Access Token (15m)** + rotating **Refresh Token** stored in an **`HttpOnly; Secure; SameSite`** cookie.\n- **Middleware guards:** `verifyToken` authenticates (`401` on invalid/expired token), `requireRole("ADMIN")` authorizes (`403` if wrong role).\n- **Reuse detection:** Store hashed refresh tokens server-side; rotating on every refresh lets you revoke the entire session family if an old token is replayed.',
+  },
+  {
+    key: 'lab:s1-streams-upload',
+    sectionId: 'node-payments',
+    topic: 'Node Streams · Stage 1',
+    difficulty: 'Deep Dive',
+    kind: 'lab',
+    stage: 1,
+    resumeRef: 'Backend Lab · Stage 1 (Node.js & Express)',
+    question:
+      'Build a File Upload & Stream Processing API (`POST /upload` + streaming CSV export `GET /export/orders`) without crashing RAM.',
+    likelyFollowUp: 'What is backpressure in Node.js streams and why does `.pipe()` / `pipeline()` handle it?',
+    modelAnswer:
+      '**What to build:**\n- `POST /upload` using `multer` (or `fs.createReadStream`) with MIME-type + file-size validation.\n- `GET /export/orders` streaming large CSV rows directly to the HTTP response.\n\n**Key concepts to master:**\n- **Streams & Buffers vs `fs.readFile`:** `fs.readFile` buffers the entire file in RAM — 20 concurrent 200MB exports = **4GB OOM crash**. Streams process small chunks continuously with flat memory.\n- **Backpressure:** Use `stream.pipeline(...)` so Node pauses reading from disk/DB when a slow client network can’t keep up, and properly cleans up open file descriptors on client disconnect.',
+  },
+  {
+    key: 'lab:s1-payment-webhook',
+    sectionId: 'node-payments',
+    topic: 'Payments Webhook · Stage 1',
+    difficulty: 'Trap',
+    kind: 'lab',
+    stage: 1,
+    resumeRef: 'Backend Lab · Stage 1 (Node.js & Express)',
+    question:
+      'Build a Payment Webhook Receiver API (`POST /webhooks/payment`) simulating Razorpay/Stripe confirmation with HMAC security & idempotency.',
+    likelyFollowUp: 'Why must you verify the HMAC against the raw byte buffer instead of `JSON.stringify(req.body)`?',
+    modelAnswer:
+      '**What to build:**\n- `POST /webhooks/payment` reading the **raw body** before JSON parsing.\n\n**Key concepts to master:**\n- **Signature verification:** Compute HMAC-SHA256 (`crypto.createHmac("sha256", secret).update(rawBody).digest("hex")`) and compare with `crypto.timingSafeEqual` (prevents timing attacks).\n- **Idempotency:** Enforce a unique DB constraint on `eventId`; if the webhook fires twice, skip reprocessing and still return **`200 OK`**.\n- **Respond fast:** Return `200 OK` immediately after recording/enqueueing the event so the payment gateway doesn’t time out and retry.',
+  },
+
+  // ===================== STAGE 2: MONGODB & MONGOOSE PRACTICAL LABS =====================
+  {
+    key: 'lab:s2-mongo-schema',
+    sectionId: 'databases',
+    topic: 'MongoDB · Stage 2',
+    difficulty: 'Core',
+    kind: 'lab',
+    stage: 2,
+    resumeRef: 'Backend Lab · Stage 2 (MongoDB & Mongoose)',
+    question:
+      'Build MongoDB/Mongoose Schema Design (Embedding vs. Referencing) for `User`, `Product`, `Order`, and `Review`.',
+    likelyFollowUp: 'Why is embedding `shippingAddress` inside `Order` actually safer than referencing the user’s address document?',
+    modelAnswer:
+      '**What to build:**\n- Mongoose models for `User`, `Product`, `Order`, `Review`.\n- **Embed** `shippingAddress` snapshot inside `Order` (historical accuracy if the user moves later).\n- **Reference** `userId` and `productId` using `ObjectId` + `.populate()` for shared/growing entities.\n\n**Key concepts to master:**\n- **When to embed vs reference:** Embed 1-to-few immutable snapshots; reference 1-to-many unbounded lists (avoids hitting MongoDB’s **16MB document limit**).\n- **`.lean()` optimization:** Use `.lean()` on read-only queries to skip Mongoose document hydration and return plain JS objects (**2x–3x faster** JSON responses, much less memory).',
+  },
+  {
+    key: 'lab:s2-mongo-indexing',
+    sectionId: 'databases',
+    topic: 'MongoDB · Stage 2',
+    difficulty: 'Deep Dive',
+    kind: 'lab',
+    stage: 2,
+    resumeRef: 'Backend Lab · Stage 2 (MongoDB & Mongoose)',
+    question:
+      'MongoDB Indexing & Query Optimization Lab: seed 50,000 orders and optimize `Order.find({ userId, status: "PAID" }).sort({ createdAt: -1 })`.',
+    likelyFollowUp: 'Why does the ESR (Equality–Sort–Range) order put `createdAt` before a price range filter?',
+    modelAnswer:
+      '**What to build:**\n- Seed 50,000 dummy orders and run `.explain("executionStats")` before and after adding a compound index: `{ userId: 1, status: 1, createdAt: -1 }`.\n\n**Key concepts to master:**\n- **`COLLSCAN` vs `IXSCAN`:** Compare `totalDocsExamined` vs `nReturned` and `executionTimeMillis`.\n- **ESR rule (Equality → Sort → Range):** Equality fields (`userId`, `status`) first, Sort field (`createdAt: -1`) next so MongoDB skips an in-memory sort, Range filters (`price: { $gte: 500 }`) last.\n- **Write cost:** Every extra index must be updated on every `INSERT/UPDATE/DELETE`, slowing write-heavy workloads.',
+  },
+  {
+    key: 'lab:s2-mongo-aggregation',
+    sectionId: 'databases',
+    topic: 'MongoDB · Stage 2',
+    difficulty: 'Deep Dive',
+    kind: 'lab',
+    stage: 2,
+    resumeRef: 'Backend Lab · Stage 2 (MongoDB & Mongoose)',
+    question:
+      'Build a MongoDB Aggregation Pipeline API (`GET /api/analytics/sales`) for revenue per category, top 5 products, and monthly order counts.',
+    likelyFollowUp: 'Why should `$match` always be placed as early as possible in an aggregation pipeline?',
+    modelAnswer:
+      '**What to build:**\n- `GET /api/analytics/sales` computing: total revenue per category, top 5 selling products, and monthly order counts.\n\n**Key concepts to master:**\n- **`$match` first:** Shrinks working document set immediately and can leverage indexes!\n- **`$unwind`:** Flattens the `items` array so each line item can be summed/grouped independently.\n- **`$lookup`:** Joins product/category metadata.\n- **`$group` → `$sort` → `$limit` → `$project`:** Aggregates totals, ranks top 5 products, and shapes clean API output.',
+  },
+
+  // ===================== STAGE 3: POSTGRESQL & PRISMA PRACTICAL LABS =====================
+  {
+    key: 'lab:s3-prisma-schema',
+    sectionId: 'databases',
+    topic: 'PostgreSQL / Prisma · Stage 3',
+    difficulty: 'Core',
+    kind: 'lab',
+    stage: 3,
+    resumeRef: 'Backend Lab · Stage 3 (PostgreSQL & Prisma)',
+    question:
+      'Build a Relational E-Commerce Schema & Migrations in `schema.prisma` (`User` 1:N `Order`, `Order` M:N `Product` via `OrderItem`, self-referencing `Category`).',
+    likelyFollowUp: 'Why should `OrderItem` store `unitPrice` even though `Product` already has a `price` column?',
+    modelAnswer:
+      '**What to build:**\n- `schema.prisma` defining `User` (1-to-Many `Order`), `Order` (Many-to-Many `Product` via explicit `OrderItem` join model), and `Category` (self-relation `parentId` → `subcategories`). Run `npx prisma migrate dev`.\n\n**Key concepts to master:**\n- Primary/foreign keys, `@@unique` composite constraints, and explicit **`onDelete`** rules (`Cascade` for order items vs `Restrict` for products referenced by historical orders!).\n- Always snapshot `unitPrice` on `OrderItem` so future price changes don’t rewrite past receipts.',
+  },
+  {
+    key: 'lab:s3-acid-checkout',
+    sectionId: 'databases',
+    topic: 'PostgreSQL / Prisma · Stage 3',
+    difficulty: 'Trap',
+    kind: 'lab',
+    stage: 3,
+    resumeRef: 'Backend Lab · Stage 3 (PostgreSQL & Prisma)',
+    question:
+      'Build Atomic Checkout with ACID Transactions (`POST /api/orders/checkout`) inside `prisma.$transaction` to prevent overselling.',
+    likelyFollowUp: 'What happens inside PostgreSQL when two checkout requests touch the exact same product row?',
+    modelAnswer:
+      '**What to build:**\n- `POST /api/orders/checkout` that verifies stock, decrements inventory, creates the `Order` + `OrderItem`s, and inserts the `Payment` row inside **`prisma.$transaction(async (tx) => { ... })`**.\n\n**Key concepts to master:**\n- **ACID rollback:** If any step throws (e.g., stock hits `0` mid-checkout), PostgreSQL rolls back *every* write atomically.\n- **Row-level locking:** Use conditional atomic update (`WHERE id = $1 AND stock >= qty`) or `SELECT ... FOR UPDATE` (`tx.$queryRaw`) so concurrent checkouts serialize cleanly without overselling.',
+  },
+  {
+    key: 'lab:s3-n1-cursor',
+    sectionId: 'databases',
+    topic: 'PostgreSQL / Prisma · Stage 3',
+    difficulty: 'Core',
+    kind: 'lab',
+    stage: 3,
+    resumeRef: 'Backend Lab · Stage 3 (PostgreSQL & Prisma)',
+    question:
+      'Fix N+1 Queries & Implement Cursor Pagination (`GET /api/orders?cursor=ord_123&limit=20`) in Prisma.',
+    likelyFollowUp: 'Why does `OFFSET 50000` get slow even with an index, while cursor pagination stays fast?',
+    modelAnswer:
+      '**What to build:**\n- `GET /api/orders?cursor=ord_123&limit=20` returning orders with user and item details without loop queries.\n\n**Key concepts to master:**\n- **Eliminate N+1:** Use Prisma `include` / `select` to fetch relations in batched `WHERE id IN (...)` queries instead of querying inside a `for` loop.\n- **Cursor vs `OFFSET`:** `OFFSET 50000` still scans and discards 50,000 rows; **`cursor` + `take: limit + 1` + `skip: 1`** jumps straight via index (`WHERE id < cursor`) in constant time and avoids duplicate/skipped rows when new orders arrive mid-scroll.',
+  },
+
+  // ===================== STAGE 4: NESTJS ENTERPRISE BACKEND =====================
+  {
+    key: 'lab:s4-nestjs-modular',
+    sectionId: 'node-payments',
+    topic: 'NestJS · Stage 4',
+    difficulty: 'Deep Dive',
+    kind: 'lab',
+    stage: 4,
+    resumeRef: 'Backend Lab · Stage 4 (NestJS · AuthaaS)',
+    question:
+      'Build a Modular NestJS REST API with DTO Validation (`class-validator` `CreateProductDto`, global `ValidationPipe`, Guards, Interceptors & Filters).',
+    likelyFollowUp: 'What is the exact request lifecycle order in NestJS (Middleware → Guard → Interceptor → Pipe → Handler)?',
+    modelAnswer:
+      '**What to build:**\n- Refactor Products & Auth APIs into NestJS **Modules, Controllers, and Services** with `CreateProductDto` (`@IsString`, `@IsPositive`) and global `ValidationPipe({ whitelist: true, forbidNonWhitelisted: true })`.\n\n**Key concepts to master:**\n- **Dependency Injection (DI):** Services are `@Injectable()` providers wired automatically via constructors — easy to unit-test with mocks.\n- **Lifecycle order:** **Middleware → Guards** (JWT/RBAC) **→ Interceptors (before) → Pipes** (DTO validation/transform) **→ Controller Handler → Interceptors (after) → Exception Filters** (error formatting).',
+  },
+
+  // ===================== STAGE 5: REDIS, WEBSOCKETS & QUEUES =====================
+  {
+    key: 'lab:s5-redis-cache',
+    sectionId: 'system-design',
+    topic: 'Redis · Stage 5',
+    difficulty: 'Core',
+    kind: 'lab',
+    stage: 5,
+    resumeRef: 'Backend Lab · Stage 5 (Redis Cache-Aside)',
+    question:
+      'Build a Redis Cache-Aside API (`GET /api/products/:id` with 60s `SETEX` TTL + `redis.del` invalidation on `PATCH`).',
+    likelyFollowUp: 'What is a cache stampede (thundering herd) when a popular product key expires?',
+    modelAnswer:
+      '**What to build:**\n- `GET /api/products/:id`: check `redis.get("product:" + id)` → on **cache hit**, return immediately; on **cache miss**, query PostgreSQL, store via `SETEX key 60 json`, and return.\n- `PATCH /api/products/:id`: update PostgreSQL, then **invalidate** with `redis.del(key)`.\n\n**Key concepts to master:**\n- Cache hit/miss ratio, TTL expiration to bound staleness, and **delete-on-write** invalidation (safer than overwriting cache during concurrent edits!).\n- **Stampede mitigation:** Add jittered TTLs, single-flight locking, or stale-while-revalidate for hot keys.',
+  },
+  {
+    key: 'lab:s5-redis-ratelimit',
+    sectionId: 'system-design',
+    topic: 'Redis · Stage 5',
+    difficulty: 'Core',
+    kind: 'lab',
+    stage: 5,
+    resumeRef: 'Backend Lab · Stage 5 (Redis Rate Limiter)',
+    question:
+      'Build Redis Rate Limiter Middleware protecting `/auth/login` (10 req/min per IP/user returning `429` + `Retry-After`).',
+    likelyFollowUp: 'Why is running `INCR` and `EXPIRE` as two separate Redis commands slightly buggy under crashes?',
+    modelAnswer:
+      '**What to build:**\n- Middleware keyed by `rl:login:${ip}` incrementing the counter with a 60s window; if count `> 10`, return **`429 Too Many Requests`** and set **`Retry-After`** header (TTL seconds left).\n\n**Key concepts to master:**\n- Protects against brute-force logins and traffic spikes across **multiple** Node instances (unlike in-memory Maps!).\n- **Atomicity fix:** If the process crashes between `INCR` and `EXPIRE`, the key could live forever! Execute both together inside a **Redis Lua script** or `MULTI/EXEC` pipeline.',
+  },
+  {
+    key: 'lab:s5-socket-bullmq',
+    sectionId: 'node-payments',
+    topic: 'Socket.IO & BullMQ · Stage 5',
+    difficulty: 'Deep Dive',
+    kind: 'lab',
+    stage: 5,
+    resumeRef: 'Backend Lab · Stage 5 (Real-Time + Queues · TamilLoft)',
+    question:
+      'Build Real-Time Socket.IO Rooms (`socket.join("bus_101")`) + a Background Job Queue (BullMQ / RabbitMQ) so HTTP responds in `<50ms`.',
+    likelyFollowUp: 'How do you handle a failed email/invoice job without losing it or hammering the SMTP server?',
+    modelAnswer:
+      '**What to build:**\n- Emit live bus/order updates strictly to scoped rooms (`io.to("bus_101").emit(...)`) just like TamilLoft.\n- On order creation, push heavy **email / PDF invoice** jobs to a **BullMQ (Redis) or RabbitMQ** queue worker so the HTTP endpoint returns `202`/`201` in **`<50ms`**.\n\n**Key concepts to master:**\n- **Retries with exponential backoff** (`attempts: 3`, backoff `2s → 4s → 8s`).\n- **Dead-Letter Queue (DLQ):** After max retries, preserve failed jobs for inspection/replay instead of silently dropping them.\n- Make workers **idempotent** so a retried job never sends duplicate invoices.',
+  },
+
+  // ===================== STAGE 6: DOCKER & MICROSERVICES =====================
+  {
+    key: 'lab:s6-docker-compose',
+    sectionId: 'devops-cdn',
+    topic: 'Docker Compose · Stage 6',
+    difficulty: 'Core',
+    kind: 'lab',
+    stage: 6,
+    resumeRef: 'Backend Lab · Stage 6 (Docker & Compose)',
+    question:
+      'Dockerize Your Full Stack (`Dockerfile` + `docker-compose.yml` running Node/NestJS API + `postgres`, `mongo`, and `redis`).',
+    likelyFollowUp: 'Why does `localhost:5432` fail inside your Node container when connecting to PostgreSQL?',
+    modelAnswer:
+      '**What to build:**\n- Multi-stage **`Dockerfile`** (`builder` compiles TS → slim runtime `node:20-alpine` running as non-root `USER node`).\n- **`docker-compose.yml`** starting `api`, `postgres`, `mongo`, and `redis` together with one command (`docker compose up -d`).\n\n**Key concepts to master:**\n- **Container networking:** Inside Docker, `localhost` points to *the API container itself*! Connect via service DNS names (`postgres:5432`, `mongo:27017`, `redis:6379`).\n- **Named volumes** persist DB data across restarts.\n- **`depends_on` with `healthcheck`** ensures the API waits until Postgres/Redis are truly ready before running migrations.',
+  },
+  {
+    key: 'lab:s6-mini-microservices',
+    sectionId: 'devops-cdn',
+    topic: 'Nginx & Microservices · Stage 6',
+    difficulty: 'Deep Dive',
+    kind: 'lab',
+    stage: 6,
+    resumeRef: 'Backend Lab · Stage 6 (2-Service Mini-Microservice Split)',
+    question:
+      'Build a 2-Service Mini-Microservice Split: `auth-service` (`:4001`) + `order-service` (`:4002`) behind an Nginx reverse proxy (`:8080`).',
+    likelyFollowUp: 'Should `order-service` call `auth-service` on every single request or verify JWTs locally?',
+    modelAnswer:
+      '**What to build:**\n- `auth-service` (port `4001`) handling login/tokens.\n- `order-service` (port `4002`) handling orders.\n- **Nginx reverse proxy** (port `8080`) routing `/api/auth/*` → `auth-service:4001` and `/api/orders/*` → `order-service:4002`.\n\n**Key concepts to master:**\n- **Local JWT verification (recommended):** Verify signature locally in `order-service` (shared secret or **RS256 public key / JWKS**) so every order call doesn’t add an extra network hop or break if `auth-service` briefly restarts!\n- **Proxy headers:** Forward `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Request-Id` so rate limiting and tracing work across services.',
   },
 ];

@@ -1615,6 +1615,32 @@ app.post(
   },
 );
 
+app.post(
+  '/api/resume-prep/restore-hidden',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  async (_req, res) => {
+    try {
+      const now = new Date().toISOString();
+      const { data, result } = await mutateDB((current) => {
+        let restored = 0;
+        const nextList = (current.resumePrep ?? []).map((item) => {
+          if (!item.hidden) return item;
+          restored += 1;
+          return { ...item, hidden: false, updatedAt: now };
+        });
+        return {
+          next: { ...current, resumePrep: nextList },
+          result: restored,
+        };
+      });
+      res.json({ restored: result, data });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
+
 app.delete(
   '/api/resume-prep/:id',
   requireAuth,
