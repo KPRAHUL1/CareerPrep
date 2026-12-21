@@ -40,6 +40,7 @@ export type NavSection =
   | 'roadmaps'
   | 'jobs'
   | 'hackathons'
+  | 'sites'
   | 'import';
 
 interface DashboardViewProps {

@@ -9,6 +9,8 @@ import type {
   RoadmapItem,
   RoadmapItemInput,
   RoadmapNodeStatus,
+  SavedSite,
+  SavedSiteInput,
   TelegramStatus,
 } from './schemas.ts';
 
@@ -607,6 +609,36 @@ export function deleteResumePrepItem(
   id: string,
 ): Promise<{ deletedId: string; data: DatabaseData }> {
   return requestJson(`/api/resume-prep/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function createSavedSite(
+  payload: SavedSiteInput,
+): Promise<{ item: SavedSite; data: DatabaseData }> {
+  return requestJson<{ item: SavedSite; data: DatabaseData }>('/api/sites', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSavedSite(
+  id: string,
+  patch: Partial<SavedSiteInput>,
+): Promise<{ item: SavedSite; data: DatabaseData }> {
+  return requestJson<{ item: SavedSite; data: DatabaseData }>(
+    `/api/sites/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export function deleteSavedSite(
+  id: string,
+): Promise<{ deletedId: string; data: DatabaseData }> {
+  return requestJson(`/api/sites/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
 }

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Bookmark,
   Briefcase,
   CheckSquare,
   Code2,
@@ -28,10 +29,12 @@ import {
   commitSmartAdd,
   createCustomRoadmap,
   createRecord,
+  createSavedSite,
   deleteCustomRoadmap,
   deleteRecord,
   deleteResumePrepItem,
   deleteRoadmapItem,
+  deleteSavedSite,
   downloadDatabaseBackup,
   fetchAuthStatus,
   fetchBootstrap,
@@ -48,6 +51,7 @@ import {
   seedStarterData,
   setUnauthorizedHandler,
   updateRecord,
+  updateSavedSite,
   upsertResumePrepItem,
   upsertRoadmapNode,
   type SmartAddTarget,
@@ -64,6 +68,8 @@ import {
   type RoadmapItem,
   type RoadmapItemInput,
   type RoadmapNodeStatus,
+  type SavedSite,
+  type SavedSiteInput,
   type Task,
   type TaskInput,
   type TelegramStatus,
@@ -77,6 +83,7 @@ import { ResumePrepView } from './components/views/ResumePrepView.tsx';
 import { RoadmapView } from './components/views/RoadmapView.tsx';
 import { JobsView } from './components/views/JobsView.tsx';
 import { HackathonsView } from './components/views/HackathonsView.tsx';
+import { SitesView } from './components/views/SitesView.tsx';
 import { ImportView } from './components/views/ImportView.tsx';
 import { SetupModal } from './components/views/SetupModal.tsx';
 import { SessionsModal } from './components/views/SessionsModal.tsx';
@@ -161,6 +168,14 @@ const NAV_ITEMS: Array<{
     icon: Trophy,
   },
   {
+    id: 'sites',
+    label: 'Saved Sites',
+    title: 'Saved Sites & Platforms',
+    subtitle: 'Remember hackathon sites, coding platforms, blogs, and tools with notes synced to Telegram.',
+    ctaLabel: 'Add Site',
+    icon: Bookmark,
+  },
+  {
     id: 'import',
     label: 'CSV Import',
     title: 'CSV Data Importer',
@@ -205,6 +220,7 @@ export default function App() {
   });
   const [roadmapCreateTrigger, setRoadmapCreateTrigger] = useState(0);
   const [resumePrepCreateTrigger, setResumePrepCreateTrigger] = useState(0);
+  const [sitesCreateTrigger, setSitesCreateTrigger] = useState(0);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -767,6 +783,68 @@ export default function App() {
     }
   }, [pushToast]);
 
+  const handleCreateSite = useCallback(
+    async (input: SavedSiteInput) => {
+      try {
+        const res = await createSavedSite(input);
+        setDb(res.data);
+        pushToast('success', `Saved "${res.item.name}".`);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to save site.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleUpdateSite = useCallback(
+    async (id: string, patch: Partial<SavedSiteInput>) => {
+      const prevDb = db;
+      const now = new Date().toISOString();
+      setDb((current) => ({
+        ...current,
+        savedSites: (current.savedSites ?? []).map((site): SavedSite =>
+          site.id === id ? { ...site, ...patch, updatedAt: now } : site,
+        ),
+      }));
+      try {
+        const res = await updateSavedSite(id, patch);
+        setDb(res.data);
+      } catch (err) {
+        setDb(prevDb);
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to update site.');
+        }
+        throw err;
+      }
+    },
+    [db, pushToast],
+  );
+
+  const handleDeleteSite = useCallback(
+    async (id: string) => {
+      try {
+        const res = await deleteSavedSite(id);
+        setDb(res.data);
+        pushToast('success', 'Site deleted.');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to delete site.');
+        }
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
   const handleLogout = async () => {
     await logoutSession();
     setAuthenticated(false);
@@ -815,10 +893,15 @@ export default function App() {
     }
     if (id === 'jobs') return db.jobs.length;
     if (id === 'hackathons') return db.hackathons.length;
+    if (id === 'sites') return (db.savedSites ?? []).length;
     return null;
   };
 
   const handleHeaderCta = () => {
+    if (section === 'sites') {
+      setSitesCreateTrigger((prev) => prev + 1);
+      return;
+    }
     if (section === 'resume-prep') {
       setResumePrepCreateTrigger((prev) => prev + 1);
       return;
@@ -1132,6 +1215,16 @@ export default function App() {
                   onUpdate={makeUpdate('hackathons')}
                   onDelete={makeDelete('hackathons', 'Hackathon')}
                   createTrigger={createTriggers.hackathons}
+                />
+              )}
+              {section === 'sites' && (
+                <SitesView
+                  sites={db.savedSites ?? []}
+                  connected={Boolean(status?.connected)}
+                  onCreate={handleCreateSite}
+                  onUpdate={handleUpdateSite}
+                  onDelete={handleDeleteSite}
+                  createTrigger={sitesCreateTrigger}
                 />
               )}
               {section === 'import' && (

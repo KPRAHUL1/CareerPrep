@@ -22,6 +22,8 @@ import {
   ROADMAP_NODE_STATUSES,
   resumePrepItemInputSchema,
   roadmapItemInputSchema,
+  savedSiteInputSchema,
+  savedSitePatchSchema,
   taskInputSchema,
   taskPatchSchema,
   type CustomRoadmap,
@@ -29,6 +31,7 @@ import {
   type EntityKey,
   type ResumePrepItem,
   type RoadmapItem,
+  type SavedSite,
 } from './src/lib/schemas.ts';
 import { buildSeedDatabase } from './src/lib/seed-data.ts';
 import {
@@ -1076,6 +1079,7 @@ app.post('/api/seed', requireAuth, requireCsrfHeaderOnMutations, async (req, res
             roadmap: current.roadmap,
             customRoadmaps: current.customRoadmaps ?? [],
             resumePrep: current.resumePrep ?? [],
+            savedSites: current.savedSites ?? [],
           },
           result: {
             seeded: true,
@@ -1815,6 +1819,107 @@ app.delete(
     }
   },
 );
+
+// --- Saved Sites / Platform Directory Endpoints (atomic Telegram db.json sync) ---
+app.post('/api/sites', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const validated = savedSiteInputSchema.parse(req.body);
+    const now = new Date().toISOString();
+    const record: SavedSite = {
+      ...validated,
+      id: crypto.randomUUID(),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const { data } = await mutateDB((current) => ({
+      next: {
+        ...current,
+        savedSites: [record, ...(current.savedSites ?? [])],
+      },
+      result: record,
+    }));
+
+    res.status(201).json({ item: record, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/sites/:id', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const id = String(req.params.id ?? '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Missing site id.' });
+      return;
+    }
+    const patch = savedSitePatchSchema
+      .refine((p) => Object.keys(p).length > 0, { message: 'Patch cannot be empty.' })
+      .parse(req.body);
+    const now = new Date().toISOString();
+
+    let notFound = false;
+    let updatedItem: SavedSite | null = null;
+    const { data } = await mutateDB((current) => {
+      const list = [...(current.savedSites ?? [])];
+      const idx = list.findIndex((s) => s.id === id);
+      if (idx === -1) {
+        notFound = true;
+        return { next: current, result: null };
+      }
+      const prev = list[idx]!;
+      const nextItem: SavedSite = {
+        ...prev,
+        ...patch,
+        id: prev.id,
+        createdAt: prev.createdAt,
+        updatedAt: now,
+      };
+      list[idx] = nextItem;
+      updatedItem = nextItem;
+      return { next: { ...current, savedSites: list }, result: nextItem };
+    });
+
+    if (notFound || !updatedItem) {
+      res.status(404).json({ error: 'Saved site not found.' });
+      return;
+    }
+
+    res.json({ item: updatedItem, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/sites/:id', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {
+  try {
+    const id = String(req.params.id ?? '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Missing site id.' });
+      return;
+    }
+
+    let notFound = false;
+    const { data } = await mutateDB((current) => {
+      const list = current.savedSites ?? [];
+      const filtered = list.filter((s) => s.id !== id);
+      if (filtered.length === list.length) {
+        notFound = true;
+        return { next: current, result: false };
+      }
+      return { next: { ...current, savedSites: filtered }, result: true };
+    });
+
+    if (notFound) {
+      res.status(404).json({ error: 'Saved site not found.' });
+      return;
+    }
+
+    res.json({ deletedId: id, data });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
 
 // --- Generic CRUD Endpoints for All 5 Entities ---
 app.post('/api/:entity', requireAuth, requireCsrfHeaderOnMutations, async (req, res) => {

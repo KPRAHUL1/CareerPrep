@@ -300,6 +300,48 @@ export const resumePrepItemSchema = resumePrepItemInputSchema.extend({
   updatedAt: z.string(),
 });
 
+export const SITE_CATEGORIES = [
+  'Hackathons',
+  'Coding',
+  'Blogs',
+  'Jobs',
+  'Learning',
+  'Tools',
+  'Other',
+] as const;
+
+export const savedSiteInputSchema = z.object({
+  name: z.string().trim().min(1, 'Site name is required').max(120),
+  url: z
+    .string()
+    .trim()
+    .min(1, 'Website URL is required')
+    .max(500)
+    .refine(
+      (val) => {
+        try {
+          const parsed = new URL(val);
+          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Enter a valid http:// or https:// URL' },
+    ),
+  category: z.string().trim().min(1, 'Category is required').max(50).default('Hackathons'),
+  notes: z.string().max(2000).default(''),
+  tags: z.string().max(240).default(''),
+  pinned: z.boolean().default(false),
+});
+
+export const savedSitePatchSchema = savedSiteInputSchema.partial();
+
+export const savedSiteSchema = savedSiteInputSchema.extend({
+  id: z.string().min(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
 export const databaseSchema = z.object({
   tasks: z.array(taskSchema).default([]),
   dsa: z.array(codingProblemSchema).default([]),
@@ -309,6 +351,7 @@ export const databaseSchema = z.object({
   roadmap: z.array(roadmapItemSchema).default([]),
   customRoadmaps: z.array(customRoadmapSchema).default([]),
   resumePrep: z.array(resumePrepItemSchema).default([]),
+  savedSites: z.array(savedSiteSchema).default([]),
   meta: z
     .object({
       version: z.number().int().default(1),
@@ -356,6 +399,9 @@ export type CustomRoadmapInput = z.infer<typeof customRoadmapInputSchema>;
 export type ResumePrepStatus = (typeof RESUME_PREP_STATUSES)[number];
 export type ResumePrepItem = z.infer<typeof resumePrepItemSchema>;
 export type ResumePrepItemInput = z.infer<typeof resumePrepItemInputSchema>;
+export type SiteCategory = (typeof SITE_CATEGORIES)[number];
+export type SavedSite = z.infer<typeof savedSiteSchema>;
+export type SavedSiteInput = z.infer<typeof savedSiteInputSchema>;
 export type DatabaseData = z.infer<typeof databaseSchema>;
 
 export const ENTITY_KEYS = [
@@ -389,6 +435,7 @@ export function createEmptyDatabase(): DatabaseData {
     roadmap: [],
     customRoadmaps: [],
     resumePrep: [],
+    savedSites: [],
     meta: {
       version: 1,
       lastSyncedAt: null,
