@@ -224,7 +224,7 @@ export function ResumePrepView({
       };
     }).filter((q) => !q.hidden);
 
-    return [...customList, ...curated];
+    return [...curated, ...customList];
   }, [items]);
 
   const stats = useMemo(() => {
@@ -275,6 +275,71 @@ export function ResumePrepView({
       return true;
     });
   }, [allQuestions, activeSection, statusFilter, difficultyFilter, typeFilter, query]);
+
+  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => new Set());
+
+  const toggleSectionCollapse = (sectionId: string) => {
+    setCollapsedSections((prev) => {
+      const next = new Set(prev);
+      if (next.has(sectionId)) next.delete(sectionId);
+      else next.add(sectionId);
+      return next;
+    });
+  };
+
+  // Group filtered questions in exact RESUME_PREP_SECTIONS order so each section/topic
+  // numbers its questions cleanly as 1, 2, 3...
+  const groupedSections = useMemo(() => {
+    const bySection = new Map<string, ResolvedQuestion[]>();
+    for (const q of filteredQuestions) {
+      const bucket = bySection.get(q.sectionId);
+      if (bucket) bucket.push(q);
+      else bySection.set(q.sectionId, [q]);
+    }
+
+    const ordered: Array<{
+      id: string;
+      orderNumber: number;
+      label: string;
+      shortLabel: string;
+      subtitle: string;
+      questions: ResolvedQuestion[];
+      readyCount: number;
+    }> = [];
+
+    RESUME_PREP_SECTIONS.forEach((sec, idx) => {
+      const list = bySection.get(sec.id);
+      if (list && list.length > 0) {
+        ordered.push({
+          id: sec.id,
+          orderNumber: idx + 1,
+          label: sec.label,
+          shortLabel: sec.shortLabel,
+          subtitle: sec.subtitle,
+          questions: list,
+          readyCount: list.filter((item) => item.status === 'ready').length,
+        });
+        bySection.delete(sec.id);
+      }
+    });
+
+    // Include any custom/legacy section IDs cleanly at the end
+    let extraIndex = RESUME_PREP_SECTIONS.length;
+    for (const [id, list] of bySection.entries()) {
+      extraIndex += 1;
+      ordered.push({
+        id,
+        orderNumber: extraIndex,
+        label: id,
+        shortLabel: id,
+        subtitle: 'Custom questions',
+        questions: list,
+        readyCount: list.filter((item) => item.status === 'ready').length,
+      });
+    }
+
+    return ordered;
+  }, [filteredQuestions]);
 
   const activeResume =
     RESUME_FILES.find((r) => r.id === selectedResumeId) ?? RESUME_FILES[0];
@@ -585,7 +650,7 @@ export function ResumePrepView({
 
       {/* Section Cards Grid (matches exact resume sections) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-        {RESUME_PREP_SECTIONS.map((sec) => {
+        {RESUME_PREP_SECTIONS.map((sec, idx) => {
           const c = sectionCounts.get(sec.id) ?? { total: 0, ready: 0, practicing: 0 };
           const pct = c.total > 0 ? Math.round((c.ready / c.total) * 100) : 0;
           const active = activeSection === sec.id;
@@ -602,6 +667,9 @@ export function ResumePrepView({
             >
               <div className="flex items-start justify-between gap-2">
                 <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+                  <span className="font-mono text-xs text-slate-400 dark:text-slate-500 mr-1.5 tabular-nums">
+                    {idx + 1}.
+                  </span>
                   {sec.shortLabel}
                 </p>
                 <span className="text-xs font-mono font-semibold tabular-nums text-indigo-600 dark:text-indigo-400 shrink-0">
@@ -759,182 +827,246 @@ export function ResumePrepView({
           </p>
         </div>
       ) : (
-        <div className="space-y-3">
-          {filteredQuestions.map((q) => {
-            const expanded = isExpanded(q.key);
-            const isReady = q.status === 'ready';
-            const isPracticing = q.status === 'practicing';
-            const secLabel =
-              RESUME_PREP_SECTIONS.find((s) => s.id === q.sectionId)?.shortLabel ??
-              q.sectionId;
+        <div className="space-y-6">
+          {groupedSections.map((group) => {
+            const isCollapsed = collapsedSections.has(group.id);
+            const groupPct =
+              group.questions.length > 0
+                ? Math.round((group.readyCount / group.questions.length) * 100)
+                : 0;
 
             return (
-              <div
-                key={q.key}
-                className={`${surfaceClass} overflow-hidden transition-colors ${
-                  isReady ? 'border-emerald-300/70 dark:border-emerald-800/70' : ''
-                }`}
-              >
-                <div className="p-4 flex items-start gap-3">
-                  {/* One-click Ready toggle */}
-                  <button
-                    type="button"
-                    onClick={() => void handleQuickStatusToggle(q)}
-                    disabled={!connected}
-                    aria-label={isReady ? 'Mark as to practice' : 'Mark as ready'}
-                    title={isReady ? 'Click to unmark Ready' : 'Click to mark Ready'}
-                    className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
-                      isReady
-                        ? 'bg-emerald-600 border-emerald-700 text-white dark:bg-emerald-500 dark:border-emerald-400'
-                        : isPracticing
-                          ? 'bg-indigo-600 border-indigo-700 text-white dark:bg-indigo-500 dark:border-indigo-400'
-                          : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-[#0f141c] hover:border-emerald-500'
-                    }`}
-                  >
-                    {isReady && <Check className="w-3.5 h-3.5 stroke-[3]" />}
-                    {isPracticing && <Clock className="w-3 h-3 stroke-[2.5]" />}
-                  </button>
-
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-                      <span className="font-semibold text-slate-700 dark:text-slate-200">
-                        {secLabel}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{q.topic}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className={`font-semibold ${DIFFICULTY_TEXT[q.difficulty]}`}>
-                        {q.difficulty}
-                      </span>
-                      {q.resumeRef && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="truncate max-w-full sm:max-w-[380px]">
-                            From: {q.resumeRef}
-                          </span>
-                        </>
-                      )}
-                      {q.isCustom && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-indigo-600 dark:text-indigo-400">Custom</span>
-                        </>
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => toggleExpand(q.key)}
-                      className="text-left w-full cursor-pointer group"
-                    >
-                      <h3
-                        className={`text-sm font-semibold leading-snug text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors ${
-                          isReady ? 'opacity-85' : ''
-                        }`}
-                      >
-                        {q.question}
+              <section key={group.id} className="space-y-3">
+                {/* Ordered Section Header */}
+                <button
+                  type="button"
+                  onClick={() => toggleSectionCollapse(group.id)}
+                  className="w-full flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-[#0f141c]/90 hover:border-slate-300 dark:hover:border-slate-700 transition-colors text-left cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-7 h-7 rounded-lg bg-indigo-600 text-white text-xs font-mono font-bold tabular-nums flex items-center justify-center shrink-0">
+                      {group.orderNumber}
+                    </span>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {group.label}
                       </h3>
-                    </button>
-
-                    <div className="flex flex-wrap items-center gap-3 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => toggleExpand(q.key)}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                      >
-                        {expanded ? (
-                          <>
-                            <ChevronUp className="w-3.5 h-3.5" />
-                            Hide Answer
-                          </>
-                        ) : (
-                          <>
-                            <ChevronDown className="w-3.5 h-3.5" />
-                            Reveal Answer
-                          </>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => openEditor(q)}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
-                      >
-                        <Pencil className="w-3 h-3" />
-                        {q.notes.trim() ? 'Edit' : 'Edit / Notes'}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setDeleteTarget(q)}
-                        disabled={!connected}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50 cursor-pointer"
-                        title={q.isCustom ? 'Delete question' : 'Remove question from list'}
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        Delete
-                      </button>
-
-                      {!isPracticing && !isReady && (
-                        <button
-                          type="button"
-                          onClick={() => void handleSetStatus(q, 'practicing')}
-                          disabled={!connected}
-                          className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 disabled:opacity-50 cursor-pointer"
-                        >
-                          Mark Practicing
-                        </button>
-                      )}
-                      {isPracticing && (
-                        <button
-                          type="button"
-                          onClick={() => void handleSetStatus(q, 'ready')}
-                          disabled={!connected}
-                          className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline disabled:opacity-50 cursor-pointer"
-                        >
-                          Mark Ready
-                        </button>
-                      )}
-                      <span className="ml-auto text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
-                        Confidence {q.confidence}/5
-                      </span>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {group.subtitle}
+                      </p>
                     </div>
                   </div>
-                </div>
-
-                {expanded && (
-                  <div className="border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-[#0f141c]/70 px-4 sm:px-5 py-4 space-y-4">
-                    <div className="space-y-1.5">
-                      <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        Strong Practical Answer
-                      </p>
-                      <div className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed">
-                        <MarkdownViewer content={q.answerDraft} />
+                  <div className="flex items-center gap-3 shrink-0">
+                    <div className="hidden sm:flex items-center gap-2">
+                      <div className="w-20 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-emerald-500 dark:bg-emerald-400 transition-all duration-300"
+                          style={{ width: `${groupPct}%` }}
+                        />
                       </div>
+                      <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        {group.readyCount}/{group.questions.length}
+                      </span>
                     </div>
-
-                    {q.likelyFollowUp && (
-                      <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800 space-y-1">
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
-                          Likely Interviewer Follow-Up
-                        </p>
-                        <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                          {q.likelyFollowUp}
-                        </p>
-                      </div>
+                    <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums sm:hidden font-mono">
+                      {group.readyCount}/{group.questions.length}
+                    </span>
+                    {isCollapsed ? (
+                      <ChevronDown className="w-4 h-4 text-slate-400" />
+                    ) : (
+                      <ChevronUp className="w-4 h-4 text-slate-400" />
                     )}
+                  </div>
+                </button>
 
-                    {q.notes.trim() && (
-                      <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800 space-y-1">
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                          My Personal Notes / STAR Story
-                        </p>
-                        <MarkdownViewer content={q.notes} />
-                      </div>
-                    )}
+                {!isCollapsed && (
+                  <div className="space-y-3">
+                    {group.questions.map((q, qIdx) => {
+                      const questionNumber = qIdx + 1;
+                      const expanded = isExpanded(q.key);
+                      const isReady = q.status === 'ready';
+                      const isPracticing = q.status === 'practicing';
+                      const secLabel = group.shortLabel;
+
+                      return (
+                        <div
+                          key={q.key}
+                          className={`${surfaceClass} overflow-hidden transition-colors ${
+                            isReady ? 'border-emerald-300/70 dark:border-emerald-800/70' : ''
+                          }`}
+                        >
+                          <div className="p-4 flex items-start gap-3">
+                            {/* One-click Ready toggle */}
+                            <button
+                              type="button"
+                              onClick={() => void handleQuickStatusToggle(q)}
+                              disabled={!connected}
+                              aria-label={isReady ? 'Mark as to practice' : 'Mark as ready'}
+                              title={isReady ? 'Click to unmark Ready' : 'Click to mark Ready'}
+                              className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
+                                isReady
+                                  ? 'bg-emerald-600 border-emerald-700 text-white dark:bg-emerald-500 dark:border-emerald-400'
+                                  : isPracticing
+                                    ? 'bg-indigo-600 border-indigo-700 text-white dark:bg-indigo-500 dark:border-indigo-400'
+                                    : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-[#0f141c] hover:border-emerald-500'
+                              }`}
+                            >
+                              {isReady && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                              {isPracticing && <Clock className="w-3 h-3 stroke-[2.5]" />}
+                            </button>
+
+                            <div className="min-w-0 flex-1 space-y-2">
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                                  Q{questionNumber}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                                  {secLabel}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span>{q.topic}</span>
+                                <span aria-hidden="true">·</span>
+                                <span className={`font-semibold ${DIFFICULTY_TEXT[q.difficulty]}`}>
+                                  {q.difficulty}
+                                </span>
+                                {q.resumeRef && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="truncate max-w-full sm:max-w-[380px]">
+                                      From: {q.resumeRef}
+                                    </span>
+                                  </>
+                                )}
+                                {q.isCustom && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-indigo-600 dark:text-indigo-400">Custom</span>
+                                  </>
+                                )}
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => toggleExpand(q.key)}
+                                className="text-left w-full cursor-pointer group"
+                              >
+                                <h3
+                                  className={`text-sm font-semibold leading-snug text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors ${
+                                    isReady ? 'opacity-85' : ''
+                                  }`}
+                                >
+                                  <span className="font-mono text-slate-400 dark:text-slate-500 mr-1.5 tabular-nums">
+                                    {questionNumber}.
+                                  </span>
+                                  {q.question}
+                                </h3>
+                              </button>
+
+                              <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleExpand(q.key)}
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                >
+                                  {expanded ? (
+                                    <>
+                                      <ChevronUp className="w-3.5 h-3.5" />
+                                      Hide Answer
+                                    </>
+                                  ) : (
+                                    <>
+                                      <ChevronDown className="w-3.5 h-3.5" />
+                                      Reveal Answer
+                                    </>
+                                  )}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => openEditor(q)}
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  {q.notes.trim() ? 'Edit' : 'Edit / Notes'}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteTarget(q)}
+                                  disabled={!connected}
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50 cursor-pointer"
+                                  title={q.isCustom ? 'Delete question' : 'Remove question from list'}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  Delete
+                                </button>
+
+                                {!isPracticing && !isReady && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSetStatus(q, 'practicing')}
+                                    disabled={!connected}
+                                    className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    Mark Practicing
+                                  </button>
+                                )}
+                                {isPracticing && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSetStatus(q, 'ready')}
+                                    disabled={!connected}
+                                    className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline disabled:opacity-50 cursor-pointer"
+                                  >
+                                    Mark Ready
+                                  </button>
+                                )}
+                                <span className="ml-auto text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                                  Confidence {q.confidence}/5
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {expanded && (
+                            <div className="border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-[#0f141c]/70 px-4 sm:px-5 py-4 space-y-4">
+                              <div className="space-y-1.5">
+                                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                  Strong Practical Answer
+                                </p>
+                                <div className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed">
+                                  <MarkdownViewer content={q.answerDraft} />
+                                </div>
+                              </div>
+
+                              {q.likelyFollowUp && (
+                                <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800 space-y-1">
+                                  <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                                    Likely Interviewer Follow-Up
+                                  </p>
+                                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                                    {q.likelyFollowUp}
+                                  </p>
+                                </div>
+                              )}
+
+                              {q.notes.trim() && (
+                                <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800 space-y-1">
+                                  <p className="text-[11px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                                    My Personal Notes / STAR Story
+                                  </p>
+                                  <MarkdownViewer content={q.notes} />
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
-              </div>
+              </section>
             );
           })}
         </div>
