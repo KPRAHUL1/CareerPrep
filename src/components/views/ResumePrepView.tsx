@@ -1,5 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronUp,
@@ -43,6 +45,7 @@ interface ResumePrepViewProps {
   items: ResumePrepItem[];
   connected: boolean;
   onUpsert: (input: ResumePrepItemInput) => Promise<void>;
+  onReorder: (items: ResumePrepItemInput[]) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onReset: (includeCustom: boolean) => Promise<void>;
   onRestoreHidden: () => Promise<void>;
@@ -66,6 +69,8 @@ interface ResolvedQuestion {
   itemId?: string;
   kind: 'qa' | 'lab';
   stage?: number;
+  sortOrder?: number;
+  defaultIndex: number;
 }
 
 const STATUS_META: Record<
@@ -99,6 +104,7 @@ export function ResumePrepView({
   items,
   connected,
   onUpsert,
+  onReorder,
   onDelete,
   onReset,
   onRestoreHidden,
@@ -135,8 +141,14 @@ export function ResumePrepView({
   const [draftConfidence, setDraftConfidence] = useState(3);
   const [draftAnswer, setDraftAnswer] = useState('');
   const [draftNotes, setDraftNotes] = useState('');
+  const [draftOrder, setDraftOrder] = useState<string>('');
   const [answerTab, setAnswerTab] = useState<'write' | 'preview'>('preview');
   const [savingEdit, setSavingEdit] = useState(false);
+
+  // Inline Q# order editor
+  const [editingOrderKey, setEditingOrderKey] = useState<string | null>(null);
+  const [orderInputValue, setOrderInputValue] = useState('');
+  const [reordering, setReordering] = useState(false);
 
   // Add Custom Question Modal
   const [addOpen, setAddOpen] = useState(false);
@@ -176,6 +188,7 @@ export function ResumePrepView({
     const savedMap = new Map<string, ResumePrepItem>();
     const customList: ResolvedQuestion[] = [];
 
+    const curatedCount = RESUME_PREP_BANK.length;
     for (const item of items) {
       if (item.isCustom) {
         if (!item.hidden) {
@@ -195,6 +208,8 @@ export function ResumePrepView({
             hidden: false,
             itemId: item.id,
             kind: item.resumeRef.toLowerCase().includes('lab') ? 'lab' : 'qa',
+            sortOrder: item.sortOrder,
+            defaultIndex: curatedCount + customList.length,
           });
         }
       } else {
@@ -202,7 +217,7 @@ export function ResumePrepView({
       }
     }
 
-    const curated = RESUME_PREP_BANK.map((q): ResolvedQuestion => {
+    const curated = RESUME_PREP_BANK.map((q, idx): ResolvedQuestion => {
       const saved = savedMap.get(q.key);
       return {
         key: q.key,
@@ -221,10 +236,18 @@ export function ResumePrepView({
         itemId: saved?.id,
         kind: q.kind ?? 'qa',
         stage: q.stage,
+        sortOrder: saved?.sortOrder,
+        defaultIndex: idx,
       };
     }).filter((q) => !q.hidden);
 
-    return [...curated, ...customList];
+    // Sort globally by section sortOrder (undefined falls back cleanly to defaultIndex)
+    return [...curated, ...customList].sort((a, b) => {
+      const aOrder = a.sortOrder ?? 1000 + a.defaultIndex;
+      const bOrder = b.sortOrder ?? 1000 + b.defaultIndex;
+      if (aOrder !== bOrder) return aOrder - bOrder;
+      return a.defaultIndex - b.defaultIndex;
+    });
   }, [items]);
 
   const stats = useMemo(() => {
@@ -407,7 +430,87 @@ export function ResumePrepView({
     }
   };
 
+  const toUpsertPayload = (
+    q: ResolvedQuestion,
+    overrides: Partial<ResumePrepItemInput> = {},
+  ): ResumePrepItemInput => ({
+    questionKey: q.key,
+    sectionId: q.sectionId,
+    topic: q.topic,
+    difficulty: q.difficulty,
+    resumeRef: q.resumeRef,
+    question: q.question,
+    likelyFollowUp: q.likelyFollowUp,
+    answerDraft: q.answerDraft,
+    notes: q.notes,
+    status: q.status,
+    confidence: q.confidence,
+    isCustom: q.isCustom,
+    hidden: q.hidden,
+    sortOrder: q.sortOrder,
+    ...overrides,
+  });
+
+  const getFullSectionQuestions = (sectionId: string): ResolvedQuestion[] =>
+    allQuestions
+      .filter((item) => item.sectionId === sectionId)
+      .sort((a, b) => {
+        const aOrder = a.sortOrder ?? 1000 + a.defaultIndex;
+        const bOrder = b.sortOrder ?? 1000 + b.defaultIndex;
+        if (aOrder !== bOrder) return aOrder - bOrder;
+        return a.defaultIndex - b.defaultIndex;
+      });
+
+  const handleMoveQuestionToPosition = async (
+    q: ResolvedQuestion,
+    targetPosition1Based: number,
+  ) => {
+    if (!connected || reordering) return;
+    const sectionList = getFullSectionQuestions(q.sectionId);
+    const currentIdx = sectionList.findIndex((item) => item.key === q.key);
+    if (currentIdx === -1) return;
+
+    const clampedIdx = Math.max(
+      0,
+      Math.min(sectionList.length - 1, targetPosition1Based - 1),
+    );
+    if (clampedIdx === currentIdx) return;
+
+    const nextList = [...sectionList];
+    const [moved] = nextList.splice(currentIdx, 1);
+    nextList.splice(clampedIdx, 0, moved!);
+
+    const payload = nextList.map((item, idx) =>
+      toUpsertPayload(item, { sortOrder: idx }),
+    );
+    setReordering(true);
+    try {
+      await onReorder(payload);
+    } catch {
+      // Handled upstream
+    } finally {
+      setReordering(false);
+    }
+  };
+
+  const handleMoveRelative = async (q: ResolvedQuestion, delta: -1 | 1) => {
+    const sectionList = getFullSectionQuestions(q.sectionId);
+    const currentIdx = sectionList.findIndex((item) => item.key === q.key);
+    if (currentIdx === -1) return;
+    await handleMoveQuestionToPosition(q, currentIdx + 1 + delta);
+  };
+
+  const handleCommitInlineOrder = async (q: ResolvedQuestion) => {
+    const raw = orderInputValue.trim();
+    setEditingOrderKey(null);
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed < 1) return;
+    await handleMoveQuestionToPosition(q, parsed);
+  };
+
   const openEditor = (q: ResolvedQuestion) => {
+    const sectionList = getFullSectionQuestions(q.sectionId);
+    const pos = sectionList.findIndex((item) => item.key === q.key);
     setEditing(q);
     setDraftQuestion(q.question);
     setDraftSectionId(q.sectionId);
@@ -419,6 +522,7 @@ export function ResumePrepView({
     setDraftConfidence(q.confidence);
     setDraftAnswer(q.answerDraft);
     setDraftNotes(q.notes);
+    setDraftOrder(pos >= 0 ? String(pos + 1) : '');
     setAnswerTab('write');
   };
 
@@ -427,8 +531,7 @@ export function ResumePrepView({
     if (!editing || !draftQuestion.trim()) return;
     setSavingEdit(true);
     try {
-      await onUpsert({
-        questionKey: editing.key,
+      const updatedPayload = toUpsertPayload(editing, {
         sectionId: draftSectionId,
         topic: draftTopic.trim() || 'General',
         difficulty: draftDifficulty,
@@ -439,9 +542,41 @@ export function ResumePrepView({
         notes: draftNotes,
         status: draftStatus,
         confidence: draftConfidence,
-        isCustom: editing.isCustom,
         hidden: false,
       });
+      await onUpsert(updatedPayload);
+
+      // Apply requested Order # if the user changed it
+      const parsedOrder = Number(draftOrder.trim());
+      if (Number.isInteger(parsedOrder) && parsedOrder >= 1) {
+        const baseTargetList = getFullSectionQuestions(draftSectionId).filter(
+          (item) => item.key !== editing.key,
+        );
+        const movedEntry: ResolvedQuestion = {
+          ...editing,
+          sectionId: draftSectionId,
+          topic: draftTopic.trim() || 'General',
+          difficulty: draftDifficulty,
+          resumeRef: draftResumeRef.trim(),
+          question: draftQuestion.trim(),
+          likelyFollowUp: draftFollowUp.trim(),
+          answerDraft: draftAnswer,
+          notes: draftNotes,
+          status: draftStatus,
+          confidence: draftConfidence,
+          hidden: false,
+        };
+        const clampedIdx = Math.max(
+          0,
+          Math.min(baseTargetList.length, parsedOrder - 1),
+        );
+        const nextList = [...baseTargetList];
+        nextList.splice(clampedIdx, 0, movedEntry);
+        await onReorder(
+          nextList.map((item, idx) => toUpsertPayload(item, { sortOrder: idx })),
+        );
+      }
+
       setEditing(null);
     } catch {
       // Handled upstream
@@ -916,10 +1051,66 @@ export function ResumePrepView({
                             </button>
 
                             <div className="min-w-0 flex-1 space-y-2">
-                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-                                <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
-                                  Q{questionNumber}
-                                </span>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                {editingOrderKey === q.key ? (
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={group.questions.length}
+                                    autoFocus
+                                    value={orderInputValue}
+                                    onChange={(e) => setOrderInputValue(e.target.value)}
+                                    onBlur={() => void handleCommitInlineOrder(q)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        void handleCommitInlineOrder(q);
+                                      }
+                                      if (e.key === 'Escape') setEditingOrderKey(null);
+                                    }}
+                                    aria-label="Set question order"
+                                    className="w-12 rounded border border-indigo-400 bg-white dark:bg-[#0f141c] px-1.5 py-0.5 text-[11px] font-mono font-semibold text-indigo-700 dark:text-indigo-300 tabular-nums focus:outline-none"
+                                  />
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={!connected || reordering}
+                                    onClick={() => {
+                                      setEditingOrderKey(q.key);
+                                      setOrderInputValue(String(questionNumber));
+                                    }}
+                                    title="Click to change order number (e.g. 1, 2, 3)"
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 font-mono font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 tabular-nums cursor-pointer disabled:opacity-50"
+                                  >
+                                    Q{questionNumber}
+                                  </button>
+                                )}
+                                <div className="inline-flex items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={!connected || reordering || qIdx === 0}
+                                    onClick={() => void handleMoveRelative(q, -1)}
+                                    title="Move up"
+                                    aria-label={`Move Q${questionNumber} up`}
+                                    className="p-0.5 rounded text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                                  >
+                                    <ArrowUp className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !connected ||
+                                      reordering ||
+                                      qIdx === group.questions.length - 1
+                                    }
+                                    onClick={() => void handleMoveRelative(q, 1)}
+                                    title="Move down"
+                                    aria-label={`Move Q${questionNumber} down`}
+                                    className="p-0.5 rounded text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                                  >
+                                    <ArrowDown className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                                 <span aria-hidden="true">·</span>
                                 <span className="font-semibold text-slate-700 dark:text-slate-200">
                                   {secLabel}
@@ -1137,7 +1328,7 @@ export function ResumePrepView({
               />
             </Field>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <Field label="Section">
                 <select
                   value={draftSectionId}
@@ -1150,6 +1341,16 @@ export function ResumePrepView({
                     </option>
                   ))}
                 </select>
+              </Field>
+              <Field label="Order #" hint="Position in section">
+                <input
+                  type="number"
+                  min={1}
+                  value={draftOrder}
+                  onChange={(e) => setDraftOrder(e.target.value)}
+                  placeholder="e.g. 1"
+                  className={`${inputClass} font-mono tabular-nums`}
+                />
               </Field>
               <Field label="Difficulty">
                 <select

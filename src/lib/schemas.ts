@@ -292,6 +292,7 @@ export const resumePrepItemInputSchema = z.object({
   confidence: z.number().int().min(1).max(5).default(3),
   isCustom: z.boolean().default(false),
   hidden: z.boolean().default(false),
+  sortOrder: z.number().int().min(0).max(10000).optional(),
 });
 
 export const resumePrepItemSchema = resumePrepItemInputSchema.extend({

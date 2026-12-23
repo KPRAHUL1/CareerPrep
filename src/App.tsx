@@ -50,6 +50,7 @@ import {
   logoutAllSessions,
   logoutSession,
   refreshAccessToken,
+  reorderResumePrepItems,
   resetResumePrep,
   resetRoadmapTrack,
   restoreHiddenResumePrep,
@@ -751,6 +752,52 @@ export default function App() {
     [db, pushToast],
   );
 
+  const handleReorderResumePrep = useCallback(
+    async (orderedItems: ResumePrepItemInput[]) => {
+      if (orderedItems.length === 0) return;
+      const prevDb = db;
+      const now = new Date().toISOString();
+      setDb((current) => {
+        const list = [...(current.resumePrep ?? [])];
+        const idxByKey = new Map<string, number>();
+        list.forEach((item, idx) => idxByKey.set(item.questionKey, idx));
+        for (const entry of orderedItems) {
+          const existingIdx = idxByKey.get(entry.questionKey);
+          if (existingIdx !== undefined) {
+            list[existingIdx] = {
+              ...list[existingIdx]!,
+              sectionId: entry.sectionId,
+              sortOrder: entry.sortOrder,
+              updatedAt: now,
+            };
+          } else {
+            idxByKey.set(entry.questionKey, list.length);
+            list.push({
+              ...entry,
+              id: `temp-${entry.questionKey}`,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+        }
+        return { ...current, resumePrep: list };
+      });
+      try {
+        const res = await reorderResumePrepItems(orderedItems);
+        setDb(res.data);
+      } catch (err) {
+        setDb(prevDb);
+        if (err instanceof ApiError && err.status === 401) {
+          pushToast('info', 'Session expired — please sign in and try again.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to save question order.');
+        }
+        throw err;
+      }
+    },
+    [db, pushToast],
+  );
+
   const handleDeleteResumePrep = useCallback(
     async (id: string) => {
       try {
@@ -1346,6 +1393,7 @@ export default function App() {
                   items={db.resumePrep ?? []}
                   connected={Boolean(status?.connected)}
                   onUpsert={handleUpsertResumePrep}
+                  onReorder={handleReorderResumePrep}
                   onDelete={handleDeleteResumePrep}
                   onReset={handleResetResumePrep}
                   onRestoreHidden={handleRestoreHiddenResumePrep}

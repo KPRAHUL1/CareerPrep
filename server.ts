@@ -1735,6 +1735,58 @@ app.post(
 );
 
 app.post(
+  '/api/resume-prep/reorder',
+  requireAuth,
+  requireCsrfHeaderOnMutations,
+  async (req, res) => {
+    try {
+      const bodySchema = z.object({
+        items: z.array(resumePrepItemInputSchema).min(1).max(200),
+      });
+      const { items: incoming } = bodySchema.parse(req.body);
+      const now = new Date().toISOString();
+
+      const { data, result } = await mutateDB((current) => {
+        const list = [...(current.resumePrep ?? [])];
+        const indexByKey = new Map<string, number>();
+        list.forEach((entry, idx) => indexByKey.set(entry.questionKey, idx));
+
+        for (const item of incoming) {
+          const existingIdx = indexByKey.get(item.questionKey);
+          if (existingIdx !== undefined) {
+            const prev = list[existingIdx]!;
+            list[existingIdx] = {
+              ...prev,
+              sectionId: item.sectionId,
+              sortOrder: item.sortOrder,
+              updatedAt: now,
+            };
+          } else {
+            const created: ResumePrepItem = {
+              ...item,
+              id: crypto.randomUUID(),
+              createdAt: now,
+              updatedAt: now,
+            };
+            indexByKey.set(created.questionKey, list.length);
+            list.push(created);
+          }
+        }
+
+        return {
+          next: { ...current, resumePrep: list },
+          result: incoming.length,
+        };
+      });
+
+      res.json({ updated: result, data });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  },
+);
+
+app.post(
   '/api/resume-prep/reset',
   requireAuth,
   requireCsrfHeaderOnMutations,

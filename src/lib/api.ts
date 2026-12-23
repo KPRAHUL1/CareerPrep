@@ -589,6 +589,18 @@ export function upsertResumePrepItem(
   );
 }
 
+export function reorderResumePrepItems(
+  items: ResumePrepItemInput[],
+): Promise<{ updated: number; data: DatabaseData }> {
+  return requestJson<{ updated: number; data: DatabaseData }>(
+    '/api/resume-prep/reorder',
+    {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    },
+  );
+}
+
 export function resetResumePrep(
   includeCustom = false,
 ): Promise<{ cleared: number; data: DatabaseData }> {
