@@ -52,6 +52,63 @@ const emptyForm = (): HackathonInput => ({
   notes: '',
 });
 
+const QUICK_IMPORT_HACKATHONS: HackathonInput[] = [
+  {
+    name: 'Future AGI Hacks',
+    platform: 'Geek Room',
+    track: 'AI Agents (Simulate, Evaluate, Guard, Observe, Optimize)',
+    teamName: '',
+    registrationDeadline: '2027-01-07',
+    eventDates: 'Dec 15, 2026 – Jan 16, 2027',
+    frontendStack: '',
+    backendStack: '',
+    databaseInfra: '',
+    priority: 'High',
+    deploymentStatus: 'Not Started',
+    submissionStatus: 'In Progress',
+    repoLink: '',
+    liveLink: 'https://spaces.geekroom.co.in/dashboard/future-agi-hacks',
+    notes:
+      'by Geek Room × Future AGI (Online · Global). Tagline: "AI agents hallucinate. Build ones that don\'t." Registration confirmed ("You\'re in"). Registration ends Dec 31, 2026. Current round 1 of 1: Build phase (Dec 15 – Jan 7, 2027). 0 of 1 required form submitted — submit Project submission to be eligible.',
+  },
+  {
+    name: 'Graft Hacks',
+    platform: 'Geek Room',
+    track: 'Build AI Agents · Polyglot Apps · Zero Glue Code',
+    teamName: '',
+    registrationDeadline: '2027-01-31',
+    eventDates: 'Jan 15, 2027 – Feb 27, 2027',
+    frontendStack: '',
+    backendStack: '',
+    databaseInfra: '',
+    priority: 'Medium',
+    deploymentStatus: 'Not Started',
+    submissionStatus: 'Planning',
+    repoLink: '',
+    liveLink: 'https://spaces.geekroom.co.in/',
+    notes:
+      'by Geek Room × Graftcode (Online · Global). Tagline: "Stop wiring code. Start building ideas." Registration confirmed ("You\'re in"). Registration ends Jan 15, 2027. Current round 1 of 1: Build phase (Jan 15 – Jan 31, 2027). 0 of 1 required form submitted.',
+  },
+  {
+    name: 'Sarvam AI Year-End Hackathon',
+    platform: 'Other',
+    track: 'Sarvam AI Products (Solo or team, max 4)',
+    teamName: '',
+    registrationDeadline: '2026-12-30',
+    eventDates: 'Dec 25 – Dec 30, 2026',
+    frontendStack: '',
+    backendStack: '',
+    databaseInfra: '',
+    priority: 'High',
+    deploymentStatus: 'Not Started',
+    submissionStatus: 'Planning',
+    repoLink: '',
+    liveLink: 'https://www.sarvam.ai/year-end-hackathon#leaderboard',
+    notes:
+      '5-day online hackathon by Sarvam AI (Dec 25 – Dec 30, 2026). Open to all, solo or team up to 4. Tagline: "Build. Experiment. Ship." Build using Sarvam AI products for mystery rewards & prizes. Kickoff Dec 25, 2026 (register & join Discord from the hackathon page).',
+  },
+];
+
 export function HackathonsView({
   hackathons,
   onCreate,
@@ -70,6 +127,27 @@ export function HackathonsView({
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Hackathon | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [importingName, setImportingName] = useState<string | null>(null);
+
+  const missingQuickImports = useMemo(() => {
+    const existingNames = new Set(hackathons.map((h) => h.name.trim().toLowerCase()));
+    return QUICK_IMPORT_HACKATHONS.filter(
+      (item) => !existingNames.has(item.name.trim().toLowerCase()),
+    );
+  }, [hackathons]);
+
+  async function handleQuickImport(items: HackathonInput[], key: string) {
+    setImportingName(key);
+    try {
+      for (const item of items) {
+        await onCreate(item);
+      }
+    } catch {
+      // Handled via parent toast
+    } finally {
+      setImportingName(null);
+    }
+  }
 
   React.useEffect(() => {
     if (createTrigger > 0) {
@@ -171,6 +249,48 @@ export function HackathonsView({
 
   return (
     <div className="space-y-5">
+      {missingQuickImports.length > 0 && (
+        <div
+          className={`${surfaceClass} p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/40 dark:bg-indigo-950/20`}
+        >
+          <div className="min-w-0 space-y-0.5">
+            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Ready to save from your screenshots ({missingQuickImports.length})
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {missingQuickImports.map((h) => `${h.name} (${h.eventDates})`).join(' · ')}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {missingQuickImports.map((item) => (
+              <button
+                key={item.name}
+                type="button"
+                disabled={importingName !== null}
+                onClick={() => void handleQuickImport([item], item.name)}
+                className={`${btnSecondaryClass} py-1.5 text-xs`}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {importingName === item.name ? 'Saving...' : item.name}
+              </button>
+            ))}
+            {missingQuickImports.length > 1 && (
+              <button
+                type="button"
+                disabled={importingName !== null}
+                onClick={() => void handleQuickImport(missingQuickImports, '__ALL__')}
+                className={`${btnPrimaryClass} py-1.5 text-xs`}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {importingName === '__ALL__'
+                  ? 'Saving All...'
+                  : `Save All (${missingQuickImports.length})`}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Toolbar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">

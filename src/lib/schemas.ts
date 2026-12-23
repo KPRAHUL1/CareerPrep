@@ -63,6 +63,7 @@ export const HACKATHON_PLATFORMS = [
   'HackIndia',
   'Fluxor',
   'WeMakeDevs',
+  'Geek Room',
   'Other',
 ] as const;
 
